@@ -19,16 +19,26 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK, NDK, and CMake
+      - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
-          ndk-version: "26.1.10909125"
-          cmake-version: "3.22.1"
+          cmdline-tools-version: "12266719"
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: true
+          packages: "platform-tools platforms;android-34 build-tools;34.0.0"
+
+      - name: Install Android NDK and CMake
+        shell: bash
+        run: |
+          set -e
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "ndk;26.1.10909125" "cmake;3.22.1"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
       - name: Fetch llama.cpp sources
+        shell: bash
         run: |
           set -e
           mkdir -p app/src/main/cpp
@@ -85,6 +95,7 @@ jobs:
           android {
               namespace = "com.shahen.geminiagent"
               compileSdk = 34
+              ndkVersion = "26.1.10909125"
 
               defaultConfig {
                   applicationId = "com.shahen.geminiagent"
@@ -100,6 +111,7 @@ jobs:
                   externalNativeBuild {
                       cmake {
                           cppFlags += listOf("-O3", "-std=c++17")
+                          arguments += listOf("-DCMAKE_BUILD_TYPE=Release")
                       }
                   }
               }
