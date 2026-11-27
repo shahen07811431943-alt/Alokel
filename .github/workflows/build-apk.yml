@@ -19,14 +19,29 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Set up Android SDK, NDK, and CMake
+        uses: android-actions/setup-android@v3
+        with:
+          ndk-version: "26.1.10909125"
+          cmake-version: "3.22.1"
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Generate complete Android project files
+      - name: Fetch llama.cpp sources
+        run: |
+          set -e
+          mkdir -p app/src/main/cpp
+          if [ ! -d "app/src/main/cpp/llama.cpp" ]; then
+            git clone --depth 1 https://github.com/ggml-org/llama.cpp.git app/src/main/cpp/llama.cpp
+          fi
+
+      - name: Generate complete Android project files and JNI bridge
         shell: bash
         run: |
           set -e
           mkdir -p app/src/main/java/com/shahen/geminiagent
+          mkdir -p app/src/main/cpp
 
           cat <<'EOF' > settings.gradle.kts
           pluginManagement {
@@ -77,6 +92,23 @@ jobs:
                   targetSdk = 34
                   versionCode = 1
                   versionName = "1.0"
+
+                  ndk {
+                      abiFilters += listOf("arm64-v8a")
+                  }
+
+                  externalNativeBuild {
+                      cmake {
+                          cppFlags += listOf("-O3", "-std=c++17")
+                      }
+                  }
+              }
+
+              externalNativeBuild {
+                  cmake {
+                      path = file("src/main/cpp/CMakeLists.txt")
+                      version = "3.22.1"
+                  }
               }
 
               buildTypes {
@@ -146,6 +178,228 @@ jobs:
               </application>
 
           </manifest>
+          EOF
+
+          cat <<'EOF' > app/src/main/cpp/CMakeLists.txt
+          cmake_minimum_required(VERSION 3.22.1)
+          project(llama_jni LANGUAGES CXX)
+
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+          set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
+          set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+          set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+          set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+          set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+          set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+
+          add_subdirectory(llama.cpp llama_build)
+
+          add_library(llama_jni SHARED llama_jni.cpp)
+
+          find_library(log-lib log)
+
+          target_include_directories(llama_jni PRIVATE
+              llama.cpp/include
+              llama.cpp/ggml/include
+          )
+
+          target_link_libraries(llama_jni
+              llama
+              ggml
+              ${log-lib}
+          )
+          EOF
+
+          cat <<'EOF' > app/src/main/cpp/llama_jni.cpp
+          #include <jni.h>
+          #include <string>
+          #include <vector>
+          #include <mutex>
+          #include "llama.h"
+
+          namespace {
+          std::mutex g_mutex;
+          llama_model* g_model = nullptr;
+          llama_context* g_ctx = nullptr;
+          const llama_vocab* g_vocab = nullptr;
+          std::string g_loaded_path;
+
+          void release_internal() {
+              if (g_ctx != nullptr) {
+                  llama_free(g_ctx);
+                  g_ctx = nullptr;
+              }
+              if (g_model != nullptr) {
+                  llama_model_free(g_model);
+                  g_model = nullptr;
+              }
+              g_vocab = nullptr;
+              g_loaded_path.clear();
+          }
+          } // namespace
+
+          extern "C" {
+
+          JNIEXPORT jboolean JNICALL
+          Java_com_shahen_geminiagent_LlamaNativeBridge_nativeInitModel(
+              JNIEnv* env,
+              jclass,
+              jstring jModelPath,
+              jint jThreads
+          ) {
+              std::lock_guard<std::mutex> lock(g_mutex);
+              const char* path_cstr = env->GetStringUTFChars(jModelPath, nullptr);
+              if (path_cstr == nullptr) {
+                  return JNI_FALSE;
+              }
+              std::string model_path(path_cstr);
+              env->ReleaseStringUTFChars(jModelPath, path_cstr);
+
+              if (g_model != nullptr && g_ctx != nullptr && g_loaded_path == model_path) {
+                  return JNI_TRUE;
+              }
+
+              release_internal();
+              llama_backend_init();
+
+              llama_model_params model_params = llama_model_default_params();
+              model_params.n_gpu_layers = 0;
+
+              g_model = llama_model_load_from_file(model_path.c_str(), model_params);
+              if (g_model == nullptr) {
+                  return JNI_FALSE;
+              }
+
+              g_vocab = llama_model_get_vocab(g_model);
+
+              llama_context_params ctx_params = llama_context_default_params();
+              ctx_params.n_ctx = 2048;
+              ctx_params.n_batch = 512;
+              int threads = jThreads > 0 ? jThreads : 4;
+              ctx_params.n_threads = threads;
+              ctx_params.n_threads_batch = threads;
+
+              g_ctx = llama_init_from_model(g_model, ctx_params);
+              if (g_ctx == nullptr) {
+                  release_internal();
+                  return JNI_FALSE;
+              }
+
+              g_loaded_path = model_path;
+              return JNI_TRUE;
+          }
+
+          JNIEXPORT jstring JNICALL
+          Java_com_shahen_geminiagent_LlamaNativeBridge_nativeGenerate(
+              JNIEnv* env,
+              jclass,
+              jstring jPrompt,
+              jint jMaxTokens
+          ) {
+              std::lock_guard<std::mutex> lock(g_mutex);
+              if (g_ctx == nullptr || g_model == nullptr || g_vocab == nullptr) {
+                  return env->NewStringUTF("النموذج المحلي غير مهيأ بعد في ذاكرة المحرك.");
+              }
+
+              const char* prompt_cstr = env->GetStringUTFChars(jPrompt, nullptr);
+              if (prompt_cstr == nullptr) {
+                  return env->NewStringUTF("");
+              }
+              std::string prompt(prompt_cstr);
+              env->ReleaseStringUTFChars(jPrompt, prompt_cstr);
+
+              int n_prompt = -llama_tokenize(
+                  g_vocab,
+                  prompt.c_str(),
+                  static_cast<int32_t>(prompt.size()),
+                  nullptr,
+                  0,
+                  true,
+                  true
+              );
+              if (n_prompt <= 0) {
+                  return env->NewStringUTF("تعذر ترميز النص المدخل.");
+              }
+
+              std::vector<llama_token> prompt_tokens(n_prompt);
+              int actual_tokens = llama_tokenize(
+                  g_vocab,
+                  prompt.c_str(),
+                  static_cast<int32_t>(prompt.size()),
+                  prompt_tokens.data(),
+                  static_cast<int32_t>(prompt_tokens.size()),
+                  true,
+                  true
+              );
+              if (actual_tokens <= 0) {
+                  return env->NewStringUTF("فشل تحويل النص إلى رموز.");
+              }
+              prompt_tokens.resize(actual_tokens);
+
+              llama_memory_clear(llama_get_memory(g_ctx), true);
+
+              llama_batch batch = llama_batch_get_one(
+                  prompt_tokens.data(),
+                  static_cast<int32_t>(prompt_tokens.size())
+              );
+
+              if (llama_decode(g_ctx, batch) != 0) {
+                  return env->NewStringUTF("فشل فك تشفير النص في النموذج المحلي.");
+              }
+
+              auto sparams = llama_sampler_chain_default_params();
+              llama_sampler* smpl = llama_sampler_chain_init(sparams);
+              llama_sampler_chain_add(smpl, llama_sampler_init_temp(0.7f));
+              llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+
+              std::string output_text;
+              int max_tokens = jMaxTokens > 0 ? jMaxTokens : 200;
+
+              for (int i = 0; i < max_tokens; ++i) {
+                  llama_token next_token = llama_sampler_sample(smpl, g_ctx, -1);
+                  if (llama_vocab_is_eog(g_vocab, next_token)) {
+                      break;
+                  }
+
+                  char buf[256];
+                  int n_chars = llama_token_to_piece(
+                      g_vocab,
+                      next_token,
+                      buf,
+                      sizeof(buf),
+                      0,
+                      true
+                  );
+                  if (n_chars > 0) {
+                      output_text.append(buf, n_chars);
+                  }
+
+                  llama_batch next_batch = llama_batch_get_one(&next_token, 1);
+                  if (llama_decode(g_ctx, next_batch) != 0) {
+                      break;
+                  }
+              }
+
+              llama_sampler_free(smpl);
+              if (output_text.empty()) {
+                  output_text = "لم يولّد النموذج المحلي نصاً إضافياً.";
+              }
+              return env->NewStringUTF(output_text.c_str());
+          }
+
+          JNIEXPORT void JNICALL
+          Java_com_shahen_geminiagent_LlamaNativeBridge_nativeRelease(
+              JNIEnv*,
+              jclass
+          ) {
+              std::lock_guard<std::mutex> lock(g_mutex);
+              release_internal();
+              llama_backend_free();
+          }
+
+          } // extern "C"
           EOF
 
           cat <<'EOF' > app/src/main/java/com/shahen/geminiagent/MainActivity.kt
@@ -236,6 +490,30 @@ jobs:
           import java.util.Date
           import java.util.Locale
 
+          object LlamaNativeBridge {
+              private var libraryLoaded = false
+
+              init {
+                  try {
+                      System.loadLibrary("llama_jni")
+                      libraryLoaded = true
+                  } catch (_: UnsatisfiedLinkError) {
+                      libraryLoaded = false
+                  }
+              }
+
+              fun isNativeAvailable(): Boolean = libraryLoaded
+
+              @JvmStatic
+              external fun nativeInitModel(modelPath: String, threads: Int): Boolean
+
+              @JvmStatic
+              external fun nativeGenerate(prompt: String, maxTokens: Int): String
+
+              @JvmStatic
+              external fun nativeRelease()
+          }
+
           data class AgentLogEntry(
               val id: Long,
               val time: String,
@@ -265,6 +543,16 @@ jobs:
                           }
                       }
                   }
+              }
+
+              override fun onDestroy() {
+                  if (LlamaNativeBridge.isNativeAvailable()) {
+                      try {
+                          LlamaNativeBridge.nativeRelease()
+                      } catch (_: Throwable) {
+                      }
+                  }
+                  super.onDestroy()
               }
           }
 
@@ -302,6 +590,7 @@ jobs:
               var activeModelName by remember {
                   mutableStateOf(prefs.getString(KEY_ACTIVE_GGUF_NAME, "غير مثبت") ?: "غير مثبت")
               }
+              var engineReady by remember { mutableStateOf(false) }
 
               var userCommandInput by remember {
                   mutableStateOf("اذهب وافحص حالة التطبيق والذاكرة والملفات المحلية ثم أخبرني إن كان هناك أي خلل.")
@@ -328,14 +617,29 @@ jobs:
                   )
               }
 
+              suspend fun ensureLocalModelInitialized(path: String): Boolean = withContext(Dispatchers.IO) {
+                  if (path.isBlank()) return@withContext false
+                  val f = File(path)
+                  if (!f.exists() || f.length() < 8L) return@withContext false
+                  if (!LlamaNativeBridge.isNativeAvailable()) return@withContext false
+                  try {
+                      LlamaNativeBridge.nativeInitModel(f.absolutePath, 4)
+                  } catch (_: Throwable) {
+                      false
+                  }
+              }
+
               LaunchedEffect(Unit) {
                   val modelFile = if (activeModelPath.isNotBlank()) File(activeModelPath) else null
                   val exists = modelFile != null && modelFile.exists() && modelFile.length() > 0
+                  val loaded = if (exists) ensureLocalModelInitialized(modelFile!!.absolutePath) else false
+                  engineReady = loaded
                   appendLog(
                       role = "SYSTEM",
                       title = "جاهز للتشغيل",
                       detail = if (exists) {
-                          "مفتاح النموذج المحلي نشط: ${modelFile!!.name} (${formatBytes(modelFile.length())})"
+                          "مفتاح النموذج المحلي: ${modelFile!!.name} (${formatBytes(modelFile.length())})\n" +
+                              "محرك llama.cpp: ${if (loaded) "محمّل وجاهز للاستدلال" else "الملف موجود؛ تأكد من تهيئة JNI"}"
                       } else {
                           "لم يتم تثبيت نموذج GGUF كمفتاح نشط بعد. يمكنك تنزيله أو اختيار ملف محلي."
                       }
@@ -356,16 +660,18 @@ jobs:
                                   uri = uri,
                                   onProgress = { p -> downloadProgress = p }
                               )
+                              val loaded = ensureLocalModelInitialized(installed.absolutePath)
                               prefs.edit()
                                   .putString(KEY_ACTIVE_GGUF_PATH, installed.absolutePath)
                                   .putString(KEY_ACTIVE_GGUF_NAME, installed.name)
                                   .apply()
                               activeModelPath = installed.absolutePath
                               activeModelName = installed.name
+                              engineReady = loaded
                               appendLog(
                                   role = "MODEL_KEY",
                                   title = "تم تثبيت النموذج كمفتاح نشط",
-                                  detail = "الاسم: ${installed.name}\nالحجم: ${formatBytes(installed.length())}\nالمسار: ${installed.absolutePath}"
+                                  detail = "الاسم: ${installed.name}\nالحجم: ${formatBytes(installed.length())}\nالمسار: ${installed.absolutePath}\nحالة المحرك المحلي: ${if (loaded) "جاهز" else "غير مهيأ"}"
                               )
                           } catch (e: Exception) {
                               appendLog(
@@ -469,19 +775,21 @@ jobs:
                                                   try {
                                                       val installed = downloadAndInstallGguf(
                                                           context = context,
-                                                          urlStr = ggufUrl.trim(),
+                                                          urlStr = cleanEndpointString(ggufUrl),
                                                           onProgress = { p -> downloadProgress = p }
                                                       )
+                                                      val loaded = ensureLocalModelInitialized(installed.absolutePath)
                                                       prefs.edit()
                                                           .putString(KEY_ACTIVE_GGUF_PATH, installed.absolutePath)
                                                           .putString(KEY_ACTIVE_GGUF_NAME, installed.name)
                                                           .apply()
                                                       activeModelPath = installed.absolutePath
                                                       activeModelName = installed.name
+                                                      engineReady = loaded
                                                       appendLog(
                                                           role = "MODEL_KEY",
                                                           title = "تم تنزيل النموذج وتثبيته كمفتاح نشط",
-                                                          detail = "الملف: ${installed.name}\nالحجم: ${formatBytes(installed.length())}\nالتحقق من رأس GGUF: سليم\nالمسار: ${installed.absolutePath}"
+                                                          detail = "الملف: ${installed.name}\nالحجم: ${formatBytes(installed.length())}\nالتحقق من رأس GGUF: سليم\nالمسار: ${installed.absolutePath}\nمحرك llama.cpp: ${if (loaded) "جاهز" else "غير مهيأ"}"
                                                       )
                                                   } catch (e: Exception) {
                                                       appendLog(
@@ -536,7 +844,7 @@ jobs:
                                           tint = if (activeFileValid) Color(0xFF1B5E20) else Color(0xFFB71C1C)
                                       )
                                       Text(
-                                          text = "مفتاح النموذج المحلي: $activeModelName",
+                                          text = "مفتاح النموذج المحلي: $activeModelName${if (engineReady) " (نشط في المحرك)" else ""}",
                                           fontWeight = FontWeight.SemiBold,
                                           fontSize = 13.sp
                                       )
@@ -573,8 +881,8 @@ jobs:
                                           enabled = !isBusy && geminiApiKey.isNotBlank() && userCommandInput.isNotBlank(),
                                           onClick = {
                                               val goal = userCommandInput.trim()
-                                              val key = geminiApiKey.trim()
-                                              val model = geminiModel.trim().ifBlank { "gemini-2.5-flash" }
+                                              val key = cleanEndpointString(geminiApiKey)
+                                              val model = cleanEndpointString(geminiModel).ifBlank { "gemini-2.5-flash" }
                                               scope.launch {
                                                   isBusy = true
                                                   try {
@@ -584,6 +892,11 @@ jobs:
                                                           geminiModel = model,
                                                           userGoal = goal,
                                                           activeGgufPath = activeModelPath,
+                                                          onEnsureEngine = { p ->
+                                                              val ok = ensureLocalModelInitialized(p)
+                                                              engineReady = ok
+                                                              ok
+                                                          },
                                                           onLog = { r, t, d, err -> appendLog(r, t, d, err) }
                                                       )
                                                   } catch (e: Exception) {
@@ -601,7 +914,7 @@ jobs:
                                           modifier = Modifier.weight(1f)
                                       ) {
                                           Icon(Icons.Default.Send, contentDescription = null)
-                                          Spacer(Modifier.width(6.dp))
+                                          Spacer(Modifier.width(4.dp))
                                           Text("أرسل وأمِر الوكيل")
                                       }
 
@@ -615,7 +928,12 @@ jobs:
                                                           context = context,
                                                           toolName = "inspect_app_and_model",
                                                           args = JSONObject(),
-                                                          activeGgufPath = activeModelPath
+                                                          activeGgufPath = activeModelPath,
+                                                          onEnsureEngine = { p ->
+                                                              val ok = ensureLocalModelInitialized(p)
+                                                              engineReady = ok
+                                                              ok
+                                                          }
                                                       )
                                                       appendLog(
                                                           role = "EXECUTOR",
@@ -631,7 +949,42 @@ jobs:
                                       ) {
                                           Icon(Icons.Default.PlayArrow, contentDescription = null)
                                           Spacer(Modifier.width(4.dp))
-                                          Text("فحص مباشر")
+                                          Text("فحص")
+                                      }
+
+                                      OutlinedButton(
+                                          enabled = !isBusy && userCommandInput.isNotBlank(),
+                                          onClick = {
+                                              scope.launch {
+                                                  isBusy = true
+                                                  try {
+                                                      val args = JSONObject()
+                                                          .put("prompt", userCommandInput.trim())
+                                                          .put("max_tokens", 200)
+                                                      val res = executeLocalTool(
+                                                          context = context,
+                                                          toolName = "run_local_gguf",
+                                                          args = args,
+                                                          activeGgufPath = activeModelPath,
+                                                          onEnsureEngine = { p ->
+                                                              val ok = ensureLocalModelInitialized(p)
+                                                              engineReady = ok
+                                                              ok
+                                                          }
+                                                      )
+                                                      appendLog(
+                                                          role = "LOCAL_GGUF",
+                                                          title = "تشغيل مباشر لنموذج GGUF",
+                                                          detail = res.output,
+                                                          isError = !res.ok
+                                                      )
+                                                  } finally {
+                                                      isBusy = false
+                                                  }
+                                              }
+                                          }
+                                      ) {
+                                          Text("GGUF")
                                       }
                                   }
                               }
@@ -691,6 +1044,14 @@ jobs:
                       }
                   }
               }
+          }
+
+          private fun cleanEndpointString(raw: String): String {
+              return raw
+                  .trim()
+                  .removePrefix("[")
+                  .removeSuffix("]")
+                  .trim()
           }
 
           private suspend fun downloadAndInstallGguf(
@@ -801,21 +1162,23 @@ jobs:
               geminiModel: String,
               userGoal: String,
               activeGgufPath: String,
+              onEnsureEngine: suspend (String) -> Boolean,
               onLog: (role: String, title: String, detail: String, isError: Boolean) -> Unit
           ) = withContext(Dispatchers.IO) {
               val systemPrompt = """
-          أنت "القائد السحابي (Gemini)" لوكيل يعمل داخل تطبيق أندرويد.
+          أنت "القائد السحابي (Gemini)" لوكيل يعمل داخل تطبيق أندرويد يجمع بين Gemini السحابي ومحرك GGUF المحلي (llama.cpp).
           مهمتك: إصدار أوامر دقيقة للوكيل المحلي بالداخل، ومراقبة نتيجة التنفيذ، وإذا حدث خطأ أو نقص في الفحص تصدر أمراً مصحّحاً.
 
           الأدوات المتاحة داخل التطبيق (يجب استخدامها حصراً):
-          1. inspect_app_and_model: يفحص حالة مفتاح النموذج المحلي GGUF، ذاكرة الهاتف RAM، التخزين المتاح، وحالة الشبكة. المعاملات: {}
+          1. inspect_app_and_model: يفحص حالة مفتاح النموذج المحلي GGUF، حالة محرك llama.cpp، ذاكرة الهاتف RAM، التخزين المتاح، وحالة الشبكة. المعاملات: {}
           2. list_app_files: يعرض الملفات الموجودة في مجلدات التطبيق الداخلية. المعاملات: {"target":"models_or_files"}
           3. read_text_file: يقرأ ملفاً نصياً صغيراً داخل مجلد التطبيق. المعاملات: {"file_name":"اسم_الملف"}
+          4. run_local_gguf: يشغّل النموذج المحلي المثبّت (GGUF) عبر محرك llama.cpp لتنفيذ نص أو مهمة محلية. المعاملات: {"prompt":"النص_المطلوب","max_tokens":200}
 
           قواعد الرد الصارمة:
           أجب دائماً بكائن JSON واحد فقط وبأحد الشكلين التاليين بدون أي نص إضافي قبله أو بعده:
 
-          إذا أردت أن ينفذ الوكيل المحلي أمراً أو فحصاً أو يصحح خطأً:
+          إذا أردت أن ينفذ الوكيل المحلي أمراً أو فحصاً أو يشغّل GGUF أو يصحح خطأً:
           {"action":"call_tool","tool":"اسم_الأداة","reason":"سبب الأمر أو التصحيح","args":{}}
 
           إذا اكتمل الفحص والرد وأردت إعطاء النتيجة النهائية للمستخدم:
@@ -883,7 +1246,8 @@ jobs:
                               context = context,
                               toolName = toolName,
                               args = args,
-                              activeGgufPath = activeGgufPath
+                              activeGgufPath = activeGgufPath,
+                              onEnsureEngine = onEnsureEngine
                           )
 
                           onLog(
@@ -923,11 +1287,12 @@ jobs:
               )
           }
 
-          private fun executeLocalTool(
+          private suspend fun executeLocalTool(
               context: Context,
               toolName: String,
               args: JSONObject,
-              activeGgufPath: String
+              activeGgufPath: String,
+              onEnsureEngine: suspend (String) -> Boolean
           ): ToolExecutionResult {
               return when (toolName) {
                   "inspect_app_and_model" -> {
@@ -940,8 +1305,10 @@ jobs:
                       val totalStorageBytes = stat.blockCountLong * stat.blockSizeLong
 
                       val modelFile = if (activeGgufPath.isNotBlank()) File(activeGgufPath) else null
-                      val modelStatus = if (modelFile != null && modelFile.exists() && modelFile.length() > 0) {
-                          "مثبّت ونشط | الاسم=${modelFile.name} | الحجم=${formatBytes(modelFile.length())} | المسار=${modelFile.absolutePath}"
+                      val exists = modelFile != null && modelFile.exists() && modelFile.length() > 0
+                      val engineLoaded = if (exists) onEnsureEngine(modelFile!!.absolutePath) else false
+                      val modelStatus = if (exists) {
+                          "مثبّت | الاسم=${modelFile!!.name} | الحجم=${formatBytes(modelFile.length())} | محرك_GGUF=${if (engineLoaded) "جاهز" else "غير_جاهز"} | المسار=${modelFile.absolutePath}"
                       } else {
                           "غير مثبّت أو الملف مفقود"
                       }
@@ -949,6 +1316,7 @@ jobs:
                       val online = isNetworkAvailable(context)
                       val report = JSONObject()
                           .put("status", "ok")
+                          .put("native_bridge_loaded", LlamaNativeBridge.isNativeAvailable())
                           .put("active_gguf_model", modelStatus)
                           .put("avail_ram", formatBytes(memInfo.availMem))
                           .put("total_ram", formatBytes(memInfo.totalMem))
@@ -1034,6 +1402,73 @@ jobs:
                       )
                   }
 
+                  "run_local_gguf" -> {
+                      val prompt = args.optString("prompt", "").trim()
+                      val maxTokens = args.optInt("max_tokens", 200).coerceIn(16, 1024)
+                      if (prompt.isBlank()) {
+                          return ToolExecutionResult(
+                              ok = false,
+                              tool = toolName,
+                              output = JSONObject()
+                                  .put("status", "error")
+                                  .put("error_code", "EMPTY_PROMPT")
+                                  .put("message", "النص المرسل للنموذج المحلي فارغ")
+                                  .toString(2),
+                              errorCode = "EMPTY_PROMPT"
+                          )
+                      }
+                      if (!LlamaNativeBridge.isNativeAvailable()) {
+                          return ToolExecutionResult(
+                              ok = false,
+                              tool = toolName,
+                              output = JSONObject()
+                                  .put("status", "error")
+                                  .put("error_code", "NATIVE_LIB_MISSING")
+                                  .put("message", "مكتبة libllama_jni.so غير متوفرة")
+                                  .toString(2),
+                              errorCode = "NATIVE_LIB_MISSING"
+                          )
+                      }
+                      val modelFile = if (activeGgufPath.isNotBlank()) File(activeGgufPath) else null
+                      if (modelFile == null || !modelFile.exists() || modelFile.length() < 8L) {
+                          return ToolExecutionResult(
+                              ok = false,
+                              tool = toolName,
+                              output = JSONObject()
+                                  .put("status", "error")
+                                  .put("error_code", "GGUF_MODEL_NOT_READY")
+                                  .put("message", "لم يتم تنزيل أو اختيار ملف GGUF صالح بعد")
+                                  .toString(2),
+                              errorCode = "GGUF_MODEL_NOT_READY"
+                          )
+                      }
+                      val ready = onEnsureEngine(modelFile.absolutePath)
+                      if (!ready) {
+                          return ToolExecutionResult(
+                              ok = false,
+                              tool = toolName,
+                              output = JSONObject()
+                                  .put("status", "error")
+                                  .put("error_code", "MODEL_INIT_FAILED")
+                                  .put("message", "تعذر تحميل ملف GGUF في محرك llama.cpp")
+                                  .toString(2),
+                              errorCode = "MODEL_INIT_FAILED"
+                          )
+                      }
+                      val generated = withContext(Dispatchers.IO) {
+                          LlamaNativeBridge.nativeGenerate(prompt, maxTokens)
+                      }
+                      ToolExecutionResult(
+                          ok = true,
+                          tool = toolName,
+                          output = JSONObject()
+                              .put("status", "ok")
+                              .put("model_file", modelFile.name)
+                              .put("response", generated)
+                              .toString(2)
+                      )
+                  }
+
                   else -> {
                       ToolExecutionResult(
                           ok = false,
@@ -1055,7 +1490,9 @@ jobs:
               systemInstruction: String,
               contents: JSONArray
           ): String {
-              val endpoint = "[https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey](https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey)"
+              val cleanKey = cleanEndpointString(apiKey)
+              val cleanModel = cleanEndpointString(model).ifBlank { "gemini-2.5-flash" }
+              val endpoint = "[https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent?key=$cleanKey](https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent?key=$cleanKey)"
               val payload = JSONObject()
                   .put(
                       "systemInstruction",
@@ -1071,7 +1508,7 @@ jobs:
 
               var conn: HttpURLConnection? = null
               try {
-                  conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                  conn = (URL(cleanEndpointString(endpoint)).openConnection() as HttpURLConnection).apply {
                       requestMethod = "POST"
                       connectTimeout = 20000
                       readTimeout = 30000
