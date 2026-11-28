@@ -28,7 +28,7 @@ jobs:
       - name: 4. Generate Real Shape Re-ID ONNX Model
         run: |
           pip install --quiet torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          pip install --quiet onnx
+          pip install --quiet onnx onnxscript
           mkdir -p app/src/main/assets
           cat << 'EOF' > export_model.py
           import torch
