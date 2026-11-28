@@ -1,80 +1,238 @@
-name: Audit & Verify ShapeID Architecture
+name: Build & Audit ShapeID APK
 
 on:
+  push:
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
-  audit-project:
+  build-and-audit:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
+
     steps:
-      # 1. جلب المشروع وفحص وجود الملفات الأساسية
-      - name: 1. Checkout & Check Core Files
+      - name: 1. Checkout Repository
         uses: actions/checkout@v4
+
+      - name: 2. Set up JDK 17
+        uses: actions/setup-java@v4
         with:
-          fetch-depth: 0
+          java-version: '17'
+          distribution: 'temurin'
 
-      - name: 2. Verify Project Structure & Manifest
-        run: |
-          echo "=== Checking Android Project Files ==="
-          test -f settings.gradle && echo "OK: settings.gradle" || echo "MISSING: settings.gradle"
-          test -f app/build.gradle && echo "OK: app/build.gradle" || echo "MISSING: app/build.gradle"
-          test -f app/src/main/AndroidManifest.xml && echo "OK: AndroidManifest.xml" || echo "MISSING: AndroidManifest.xml"
-          test -f app/src/main/java/com/shahen/shapeid/MainActivity.kt && echo "OK: MainActivity.kt" || echo "MISSING: MainActivity.kt"
-          test -f app/src/main/java/com/shahen/shapeid/ShapeVisionEngine.kt && echo "OK: ShapeVisionEngine.kt" || echo "MISSING: ShapeVisionEngine.kt"
-          test -f app/src/main/java/com/shahen/shapeid/DatabaseHelper.kt && echo "OK: DatabaseHelper.kt" || echo "MISSING: DatabaseHelper.kt"
-
-          echo "=== Checking Permissions & Offline Nature ==="
-          grep -n "uses-permission" app/src/main/AndroidManifest.xml || true
-          grep -rnE "Retrofit|OkHttp|http://|https://" app/src/main/java/ || echo "OK: No hardcoded external network clients found in source"
-
-      # 3. فحص تصدير نموذج ONNX وأبعاده ومخرجاته الفعلية
-      - name: 3. Setup Python & Test ONNX Model Shape and Inference
+      - name: 3. Set up Python 3.10
         uses: actions/setup-python@v5
         with:
           python-version: '3.10'
 
-      - name: 4. Run ONNX Dry-Run Verification
+      - name: 4. Export & Verify ONNX Model
         run: |
           pip install --quiet torch torchvision --index-url https://download.pytorch.org/whl/cpu
           pip install --quiet onnx onnxruntime numpy
+          mkdir -p app/src/main/assets
 
           python3 - << 'EOF'
           import os
           import numpy as np
           import onnx
           import onnxruntime as ort
+          import torch
+          import torch.nn as nn
+          import torchvision.models as models
 
-          model_path = "app/src/main/assets/shape_embedder.onnx"
-          if not os.path.exists(model_path):
-              print("INFO: shape_embedder.onnx not in repo yet (generated during build).")
-              raise SystemExit(0)
+          class ShapeEmbedder(nn.Module):
+              def __init__(self):
+                  super().__init__()
+                  base = models.mobilenet_v3_large(weights=models.MobileNet_V3_Large_Weights.DEFAULT)
+                  self.features = base.features
+                  self.avgpool = base.avgpool
+                  self.flatten = nn.Flatten()
 
-          m = onnx.load(model_path)
+              def forward(self, x):
+                  mean = torch.tensor([0.485, 0.456, 0.406], dtype=x.dtype, device=x.device).view(1, 3, 1, 1)
+                  std = torch.tensor([0.229, 0.224, 0.225], dtype=x.dtype, device=x.device).view(1, 3, 1, 1)
+                  x = (x - mean) / std
+                  x = self.features(x)
+                  x = self.avgpool(x)
+                  x = self.flatten(x)
+                  return torch.nn.functional.normalize(x, p=2, dim=1)
+
+          out_path = "app/src/main/assets/shape_embedder.onnx"
+          model = ShapeEmbedder().eval()
+          dummy = torch.randn(1, 3, 224, 224)
+
+          with torch.no_grad():
+              torch.onnx.export(
+                  model,
+                  dummy,
+                  out_path,
+                  export_params=True,
+                  opset_version=13,
+                  do_constant_folding=True,
+                  input_names=["input"],
+                  output_names=["embedding"]
+              )
+
+          m = onnx.load(out_path)
+          m.ir_version = 9
           onnx.checker.check_model(m)
-          print(f"ONNX IR Version: {m.ir_version}")
-          print(f"File size (MB): {os.path.getsize(model_path) / (1024*1024):.2f}")
+          onnx.save(m, out_path)
 
-          sess = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+          sess = ort.InferenceSession(out_path, providers=["CPUExecutionProvider"])
           inp_name = sess.get_inputs()[0].name
-          inp_shape = sess.get_inputs()[0].shape
           out_name = sess.get_outputs()[0].name
-          out_shape = sess.get_outputs()[0].shape
-          print(f"Input: {inp_name} {inp_shape} -> Output: {out_name} {out_shape}")
-
-          dummy = np.random.rand(1, 3, 224, 224).astype(np.float32)
-          out = sess.run([out_name], {inp_name: dummy})[0]
-          norm = np.linalg.norm(out[0])
-          print(f"Output vector length: {out.shape[-1]}, L2 norm: {norm:.4f}")
+          vec = sess.run([out_name], {inp_name: np.random.rand(1, 3, 224, 224).astype(np.float32)})[0]
+          norm = float(np.linalg.norm(vec[0]))
+          print(f"Model OK | Size: {os.path.getsize(out_path)/(1024*1024):.2f} MB | Dim: {vec.shape[-1]} | L2 Norm: {norm:.4f}")
+          assert abs(norm - 1.0) < 1e-2, f"Unexpected L2 norm: {norm}"
           EOF
 
-      # 5. فحص منطق الكود والعتبات والمعادلات
-      - name: 5. Audit Vision & Database Logic Parameters
+      - name: 5. Scaffold Android Project if Missing in Repo
         run: |
-          echo "=== Matching Thresholds & Weights ==="
-          grep -nE "shapeSim|colorSim|combined|isConfirmedMatch" app/src/main/java/com/shahen/shapeid/ShapeVisionEngine.kt || true
+          if [ ! -f settings.gradle ] || [ ! -f app/build.gradle ]; then
+            echo "Scaffolding Android project files..."
+            mkdir -p app/src/main/java/com/shahen/shapeid
 
-          echo "=== Database Operations ==="
-          grep -nE "fun insertShape|fun reinforceShape|fun deleteShape|fun getAllShapes" app/src/main/java/com/shahen/shapeid/DatabaseHelper.kt || true
+            cat << 'EOF' > settings.gradle
+            pluginManagement {
+                repositories {
+                    google()
+                    mavenCentral()
+                    gradlePluginPortal()
+                }
+            }
+            dependencyResolutionManagement {
+                repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+                repositories {
+                    google()
+                    mavenCentral()
+                }
+            }
+            rootProject.name = "ShapeID"
+            include ':app'
+            EOF
 
-          echo "=== Camera & Frame Analysis Rate ==="
-          grep -nE "setTargetResolution|STRATEGY_KEEP_ONLY_LATEST|lastProcessTime|boxScale" app/src/main/java/com/shahen/shapeid/MainActivity.kt || true
+            cat << 'EOF' > build.gradle
+            plugins {
+                id 'com.android.application' version '8.2.2' apply false
+                id 'org.jetbrains.kotlin.android' version '1.9.22' apply false
+            }
+            EOF
+
+            cat << 'EOF' > gradle.properties
+            org.gradle.jvmargs=-Xmx3072m -Dfile.encoding=UTF-8
+            android.useAndroidX=true
+            kotlin.code.style=official
+            android.nonTransitiveRClass=true
+            EOF
+
+            cat << 'EOF' > app/build.gradle
+            plugins {
+                id 'com.android.application'
+                id 'org.jetbrains.kotlin.android'
+            }
+
+            android {
+                namespace 'com.shahen.shapeid'
+                compileSdk 34
+
+                defaultConfig {
+                    applicationId "com.shahen.shapeid"
+                    minSdk 26
+                    targetSdk 34
+                    versionCode 1
+                    versionName "1.0"
+                    ndk {
+                        abiFilters 'arm64-v8a'
+                    }
+                }
+
+                buildTypes {
+                    release { minifyEnabled false }
+                    debug { minifyEnabled false }
+                }
+
+                compileOptions {
+                    sourceCompatibility JavaVersion.VERSION_17
+                    targetCompatibility JavaVersion.VERSION_17
+                }
+
+                kotlinOptions { jvmTarget = '17' }
+                buildFeatures { compose true }
+                composeOptions { kotlinCompilerExtensionVersion '1.5.8' }
+                androidResources { noCompress 'onnx' }
+                packaging { resources { excludes += '/META-INF/{AL2.0,LGPL2.1}' } }
+            }
+
+            dependencies {
+                implementation 'androidx.core:core-ktx:1.12.0'
+                implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.7.0'
+                implementation 'androidx.activity:activity-compose:1.8.2'
+                implementation platform('androidx.compose:compose-bom:2024.02.00')
+                implementation 'androidx.compose.ui:ui'
+                implementation 'androidx.compose.ui:ui-graphics'
+                implementation 'androidx.compose.material3:material3'
+                implementation 'androidx.compose.material:material-icons-extended'
+
+                def camerax_version = "1.3.1"
+                implementation "androidx.camera:camera-core:${camerax_version}"
+                implementation "androidx.camera:camera-camera2:${camerax_version}"
+                implementation "androidx.camera:camera-lifecycle:${camerax_version}"
+                implementation "androidx.camera:camera-view:${camerax_version}"
+
+                implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.17.1'
+            }
+            EOF
+
+            cat << 'EOF' > app/src/main/AndroidManifest.xml
+            <?xml version="1.0" encoding="utf-8"?>
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+                <uses-feature android:name="android.hardware.camera" android:required="false" />
+                <uses-permission android:name="android.permission.CAMERA" />
+                <application
+                    android:allowBackup="true"
+                    android:label="بصمة الأشكال"
+                    android:supportsRtl="true"
+                    android:theme="@android:style/Theme.Material.NoActionBar">
+                    <activity
+                        android:name=".MainActivity"
+                        android:exported="true"
+                        android:screenOrientation="portrait">
+                        <intent-filter>
+                            <action android:name="android.intent.action.MAIN" />
+                            <category android:name="android.intent.category.LAUNCHER" />
+                        </intent-filter>
+                    </activity>
+                </application>
+            </manifest>
+            EOF
+          else
+            echo "Using existing Android project files from repository."
+          fi
+
+      - name: 6. Audit Source Presence & Offline Guarantees
+        run: |
+          for f in \
+            app/src/main/java/com/shahen/shapeid/MainActivity.kt \
+            app/src/main/java/com/shahen/shapeid/ShapeVisionEngine.kt \
+            app/src/main/java/com/shahen/shapeid/DatabaseHelper.kt \
+            app/src/main/assets/shape_embedder.onnx
+          do
+            test -f "$f" && echo "OK: $f" || (echo "ERROR: Missing $f" && exit 1)
+          done
+
+          grep -rnE "Retrofit|OkHttp|http://|https://" app/src/main/java/ || echo "Offline check passed."
+
+      - name: 7. Build Debug APK
+        run: |
+          gradle wrapper --gradle-version 8.5
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+          ls -lh app/build/outputs/apk/debug/app-debug.apk
+
+      - name: 8. Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShapeID-App-Debug
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
