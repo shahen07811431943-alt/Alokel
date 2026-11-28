@@ -1,59 +1,91 @@
-name: Build Gemini Agent APK
+name: Build ShapeID Re-Identification APK
 
 on:
-  workflow_dispatch:
   push:
     branches: [ main, master ]
+  workflow_dispatch:
 
 jobs:
-  build:
+  build-android-apk:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
-      - name: Checkout repository
+      - name: 1. Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: 2. Set up JDK 17
         uses: actions/setup-java@v4
         with:
-          distribution: temurin
-          java-version: "17"
+          java-version: '17'
+          distribution: 'temurin'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: 3. Set up Python for ONNX Model Export
+        uses: actions/setup-python@v5
         with:
-          cmdline-tools-version: "12266719"
-          accept-android-sdk-licenses: true
-          log-accepted-android-sdk-licenses: true
-          packages: "platform-tools platforms;android-34 build-tools;34.0.0"
+          python-version: '3.10'
 
-      - name: Install Android NDK and CMake
-        shell: bash
+      - name: 4. Generate Real Shape Re-ID ONNX Model
         run: |
-          set -e
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager "ndk;26.1.10909125" "cmake;3.22.1"
+          pip install --quiet torch torchvision onnx --index-url https://download.pytorch.org/whl/cpu
+          pip install --quiet onnx
+          mkdir -p app/src/main/assets
+          cat << 'EOF' > export_model.py
+          import torch
+          import torch.nn as nn
+          import torchvision.models as models
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+          class ShapeEmbedder(nn.Module):
+              def __init__(self):
+                  super().__init__()
+                  # تحميل MobileNetV3-Large وإزالة طبقة التصنيف النصي لاستخراج البصمة الشكلية الخام
+                  weights = models.MobileNet_V3_Large_Weights.DEFAULT
+                  base = models.mobilenet_v3_large(weights=weights)
+                  self.features = base.features
+                  self.avgpool = base.avgpool
+                  self.flatten = nn.Flatten()
 
-      - name: Fetch llama.cpp sources
-        shell: bash
+              def forward(self, x):
+                  # تطبيع ImageNet القياسي داخل النموذج لتبسيط كود Kotlin وضمان الدقة
+                  mean = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
+                  std = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
+                  x = (x - mean) / std
+                  x = self.features(x)
+                  x = self.avgpool(x)
+                  x = self.flatten(x)
+                  # L2 Normalization للحصول على بصمة معيارية جاهزة للمقارنة
+                  x = torch.nn.functional.normalize(x, p=2, dim=1)
+                  return x
+
+          model = ShapeEmbedder()
+          model.eval()
+          dummy_input = torch.randn(1, 3, 224, 224)
+
+          torch.onnx.export(
+              model,
+              dummy_input,
+              "app/src/main/assets/shape_embedder.onnx",
+              export_params=True,
+              opset_version=13,
+              do_constant_folding=True,
+              input_names=["input"],
+              output_names=["embedding"]
+          )
+          print("ONNX Shape Embedder exported successfully!")
+          EOF
+          python3 export_model.py
+          ls -lh app/src/main/assets/shape_embedder.onnx
+
+      - name: 5. Create Complete Android Project Structure
         run: |
-          set -e
-          mkdir -p app/src/main/cpp
-          if [ ! -d "app/src/main/cpp/llama.cpp" ]; then
-            git clone --depth 1 https://github.com/ggml-org/llama.cpp.git app/src/main/cpp/llama.cpp
-          fi
+          mkdir -p app/src/main/java/com/shahen/shapeid
+          mkdir -p app/src/main/res/values
+          mkdir -p gradle/wrapper
 
-      - name: Generate complete Android project files and JNI bridge
-        shell: bash
-        run: |
-          set -e
-          mkdir -p app/src/main/java/com/shahen/geminiagent
-          mkdir -p app/src/main/cpp
-
-          cat <<'EOF' > settings.gradle.kts
+          # ---------------------------------------------------------
+          # settings.gradle
+          # ---------------------------------------------------------
+          cat << 'EOF' > settings.gradle
           pluginManagement {
               repositories {
                   google()
@@ -68,1530 +100,1033 @@ jobs:
                   mavenCentral()
               }
           }
-          rootProject.name = "GeminiAgentCommander"
-          include(":app")
+          rootProject.name = "ShapeID"
+          include ':app'
           EOF
 
-          cat <<'EOF' > build.gradle.kts
+          # ---------------------------------------------------------
+          # Root build.gradle
+          # ---------------------------------------------------------
+          cat << 'EOF' > build.gradle
           plugins {
-              id("com.android.application") version "8.5.2" apply false
-              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+              id 'com.android.application' version '8.2.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.22' apply false
           }
           EOF
 
-          cat <<'EOF' > gradle.properties
+          # ---------------------------------------------------------
+          # gradle.properties
+          # ---------------------------------------------------------
+          cat << 'EOF' > gradle.properties
           org.gradle.jvmargs=-Xmx3072m -Dfile.encoding=UTF-8
           android.useAndroidX=true
           kotlin.code.style=official
           android.nonTransitiveRClass=true
           EOF
 
-          cat <<'EOF' > app/build.gradle.kts
+          # ---------------------------------------------------------
+          # app/build.gradle (مضبوط لـ arm64-v8a لتقليص الحجم)
+          # ---------------------------------------------------------
+          cat << 'EOF' > app/build.gradle
           plugins {
-              id("com.android.application")
-              id("org.jetbrains.kotlin.android")
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
           }
 
           android {
-              namespace = "com.shahen.geminiagent"
-              compileSdk = 34
-              ndkVersion = "26.1.10909125"
+              namespace 'com.shahen.shapeid'
+              compileSdk 34
 
               defaultConfig {
-                  applicationId = "com.shahen.geminiagent"
-                  minSdk = 26
-                  targetSdk = 34
-                  versionCode = 1
-                  versionName = "1.0"
+                  applicationId "com.shahen.shapeid"
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
 
                   ndk {
-                      abiFilters += listOf("arm64-v8a")
-                  }
-
-                  externalNativeBuild {
-                      cmake {
-                          cppFlags += listOf("-O3", "-std=c++17")
-                          arguments += listOf("-DCMAKE_BUILD_TYPE=Release")
-                      }
-                  }
-              }
-
-              externalNativeBuild {
-                  cmake {
-                      path = file("src/main/cpp/CMakeLists.txt")
-                      version = "3.22.1"
+                      abiFilters 'arm64-v8a'
                   }
               }
 
               buildTypes {
                   release {
-                      isMinifyEnabled = false
-                      proguardFiles(
-                          getDefaultProguardFile("proguard-android-optimize.txt"),
-                          "proguard-rules.pro"
-                      )
+                      minifyEnabled false
+                  }
+                  debug {
+                      minifyEnabled false
                   }
               }
 
               compileOptions {
-                  sourceCompatibility = JavaVersion.VERSION_17
-                  targetCompatibility = JavaVersion.VERSION_17
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
               }
 
               kotlinOptions {
-                  jvmTarget = "17"
+                  jvmTarget = '17'
               }
 
               buildFeatures {
-                  compose = true
+                  compose true
               }
 
               composeOptions {
-                  kotlinCompilerExtensionVersion = "1.5.14"
+                  kotlinCompilerExtensionVersion '1.5.8'
+              }
+
+              androidResources {
+                  noCompress 'onnx'
+              }
+
+              packaging {
+                  resources {
+                      excludes += '/META-INF/{AL2.0,LGPL2.1}'
+                  }
               }
           }
 
           dependencies {
-              implementation("androidx.core:core-ktx:1.13.1")
-              implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
-              implementation("androidx.activity:activity-compose:1.9.3")
-              implementation(platform("androidx.compose:compose-bom:2024.09.00"))
-              implementation("androidx.compose.ui:ui")
-              implementation("androidx.compose.ui:ui-graphics")
-              implementation("androidx.compose.ui:ui-tooling-preview")
-              implementation("androidx.compose.material3:material3")
-              implementation("androidx.compose.material:material-icons-extended")
-              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+              implementation 'androidx.core:core-ktx:1.12.0'
+              implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.7.0'
+              implementation 'androidx.activity:activity-compose:1.8.2'
+              implementation platform('androidx.compose:compose-bom:2024.02.00')
+              implementation 'androidx.compose.ui:ui'
+              implementation 'androidx.compose.ui:ui-graphics'
+              implementation 'androidx.compose.material3:material3'
+              implementation 'androidx.compose.material:material-icons-extended'
+
+              // CameraX
+              def camerax_version = "1.3.1"
+              implementation "androidx.camera:camera-core:${camerax_version}"
+              implementation "androidx.camera:camera-camera2:${camerax_version}"
+              implementation "androidx.camera:camera-lifecycle:${camerax_version}"
+              implementation "androidx.camera:camera-view:${camerax_version}"
+
+              // ONNX Runtime Android (يعمل مباشرة مع Kotlin)
+              implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.17.1'
           }
           EOF
 
-          touch app/proguard-rules.pro
-
-          cat <<'EOF' > app/src/main/AndroidManifest.xml
+          # ---------------------------------------------------------
+          # AndroidManifest.xml
+          # ---------------------------------------------------------
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-              <uses-permission android:name="android.permission.INTERNET" />
-              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-feature android:name="android.hardware.camera" android:required="true" />
+              <uses-permission android:name="android.permission.CAMERA" />
 
               <application
                   android:allowBackup="true"
-                  android:label="Gemini Agent Commander"
+                  android:label="بصمة الأشكال"
                   android:supportsRtl="true"
-                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  android:theme="@android:style/Theme.Material.NoActionBar">
                   <activity
                       android:name=".MainActivity"
-                      android:exported="true">
+                      android:exported="true"
+                      android:screenOrientation="portrait">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
                   </activity>
               </application>
-
           </manifest>
           EOF
 
-          cat <<'EOF' > app/src/main/cpp/CMakeLists.txt
-          cmake_minimum_required(VERSION 3.22.1)
-          project(llama_jni LANGUAGES CXX)
+          # ---------------------------------------------------------
+          # 1. DatabaseHelper.kt (حفظ البصمات الشكلية واللونية في SQLite)
+          # ---------------------------------------------------------
+          cat << 'EOF' > app/src/main/java/com/shahen/shapeid/DatabaseHelper.kt
+          package com.shahen.shapeid
 
-          set(CMAKE_CXX_STANDARD 17)
-          set(CMAKE_CXX_STANDARD_REQUIRED ON)
-
-          set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
-          set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-          set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
-          set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-          set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
-          set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-
-          add_subdirectory(llama.cpp llama_build)
-
-          add_library(llama_jni SHARED llama_jni.cpp)
-
-          find_library(log-lib log)
-
-          target_include_directories(llama_jni PRIVATE
-              llama.cpp/include
-              llama.cpp/ggml/include
-          )
-
-          target_link_libraries(llama_jni
-              llama
-              ggml
-              ${log-lib}
-          )
-          EOF
-
-          cat <<'EOF' > app/src/main/cpp/llama_jni.cpp
-          #include <jni.h>
-          #include <string>
-          #include <vector>
-          #include <mutex>
-          #include "llama.h"
-
-          namespace {
-          std::mutex g_mutex;
-          llama_model* g_model = nullptr;
-          llama_context* g_ctx = nullptr;
-          const llama_vocab* g_vocab = nullptr;
-          std::string g_loaded_path;
-
-          void release_internal() {
-              if (g_ctx != nullptr) {
-                  llama_free(g_ctx);
-                  g_ctx = nullptr;
-              }
-              if (g_model != nullptr) {
-                  llama_model_free(g_model);
-                  g_model = nullptr;
-              }
-              g_vocab = nullptr;
-              g_loaded_path.clear();
-          }
-          } // namespace
-
-          extern "C" {
-
-          JNIEXPORT jboolean JNICALL
-          Java_com_shahen_geminiagent_LlamaNativeBridge_nativeInitModel(
-              JNIEnv* env,
-              jclass,
-              jstring jModelPath,
-              jint jThreads
-          ) {
-              std::lock_guard<std::mutex> lock(g_mutex);
-              const char* path_cstr = env->GetStringUTFChars(jModelPath, nullptr);
-              if (path_cstr == nullptr) {
-                  return JNI_FALSE;
-              }
-              std::string model_path(path_cstr);
-              env->ReleaseStringUTFChars(jModelPath, path_cstr);
-
-              if (g_model != nullptr && g_ctx != nullptr && g_loaded_path == model_path) {
-                  return JNI_TRUE;
-              }
-
-              release_internal();
-              llama_backend_init();
-
-              llama_model_params model_params = llama_model_default_params();
-              model_params.n_gpu_layers = 0;
-
-              g_model = llama_model_load_from_file(model_path.c_str(), model_params);
-              if (g_model == nullptr) {
-                  return JNI_FALSE;
-              }
-
-              g_vocab = llama_model_get_vocab(g_model);
-
-              llama_context_params ctx_params = llama_context_default_params();
-              ctx_params.n_ctx = 2048;
-              ctx_params.n_batch = 512;
-              int threads = jThreads > 0 ? jThreads : 4;
-              ctx_params.n_threads = threads;
-              ctx_params.n_threads_batch = threads;
-
-              g_ctx = llama_init_from_model(g_model, ctx_params);
-              if (g_ctx == nullptr) {
-                  release_internal();
-                  return JNI_FALSE;
-              }
-
-              g_loaded_path = model_path;
-              return JNI_TRUE;
-          }
-
-          JNIEXPORT jstring JNICALL
-          Java_com_shahen_geminiagent_LlamaNativeBridge_nativeGenerate(
-              JNIEnv* env,
-              jclass,
-              jstring jPrompt,
-              jint jMaxTokens
-          ) {
-              std::lock_guard<std::mutex> lock(g_mutex);
-              if (g_ctx == nullptr || g_model == nullptr || g_vocab == nullptr) {
-                  return env->NewStringUTF("النموذج المحلي غير مهيأ بعد في ذاكرة المحرك.");
-              }
-
-              const char* prompt_cstr = env->GetStringUTFChars(jPrompt, nullptr);
-              if (prompt_cstr == nullptr) {
-                  return env->NewStringUTF("");
-              }
-              std::string prompt(prompt_cstr);
-              env->ReleaseStringUTFChars(jPrompt, prompt_cstr);
-
-              int n_prompt = -llama_tokenize(
-                  g_vocab,
-                  prompt.c_str(),
-                  static_cast<int32_t>(prompt.size()),
-                  nullptr,
-                  0,
-                  true,
-                  true
-              );
-              if (n_prompt <= 0) {
-                  return env->NewStringUTF("تعذر ترميز النص المدخل.");
-              }
-
-              std::vector<llama_token> prompt_tokens(n_prompt);
-              int actual_tokens = llama_tokenize(
-                  g_vocab,
-                  prompt.c_str(),
-                  static_cast<int32_t>(prompt.size()),
-                  prompt_tokens.data(),
-                  static_cast<int32_t>(prompt_tokens.size()),
-                  true,
-                  true
-              );
-              if (actual_tokens <= 0) {
-                  return env->NewStringUTF("فشل تحويل النص إلى رموز.");
-              }
-              prompt_tokens.resize(actual_tokens);
-
-              llama_memory_clear(llama_get_memory(g_ctx), true);
-
-              llama_batch batch = llama_batch_get_one(
-                  prompt_tokens.data(),
-                  static_cast<int32_t>(prompt_tokens.size())
-              );
-
-              if (llama_decode(g_ctx, batch) != 0) {
-                  return env->NewStringUTF("فشل فك تشفير النص في النموذج المحلي.");
-              }
-
-              auto sparams = llama_sampler_chain_default_params();
-              llama_sampler* smpl = llama_sampler_chain_init(sparams);
-              llama_sampler_chain_add(smpl, llama_sampler_init_temp(0.7f));
-              llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
-
-              std::string output_text;
-              int max_tokens = jMaxTokens > 0 ? jMaxTokens : 200;
-
-              for (int i = 0; i < max_tokens; ++i) {
-                  llama_token next_token = llama_sampler_sample(smpl, g_ctx, -1);
-                  if (llama_vocab_is_eog(g_vocab, next_token)) {
-                      break;
-                  }
-
-                  char buf[256];
-                  int n_chars = llama_token_to_piece(
-                      g_vocab,
-                      next_token,
-                      buf,
-                      sizeof(buf),
-                      0,
-                      true
-                  );
-                  if (n_chars > 0) {
-                      output_text.append(buf, n_chars);
-                  }
-
-                  llama_batch next_batch = llama_batch_get_one(&next_token, 1);
-                  if (llama_decode(g_ctx, next_batch) != 0) {
-                      break;
-                  }
-              }
-
-              llama_sampler_free(smpl);
-              if (output_text.empty()) {
-                  output_text = "لم يولّد النموذج المحلي نصاً إضافياً.";
-              }
-              return env->NewStringUTF(output_text.c_str());
-          }
-
-          JNIEXPORT void JNICALL
-          Java_com_shahen_geminiagent_LlamaNativeBridge_nativeRelease(
-              JNIEnv*,
-              jclass
-          ) {
-              std::lock_guard<std::mutex> lock(g_mutex);
-              release_internal();
-              llama_backend_free();
-          }
-
-          } // extern "C"
-          EOF
-
-          cat <<'EOF' > app/src/main/java/com/shahen/geminiagent/MainActivity.kt
-          package com.shahen.geminiagent
-
-          import android.app.ActivityManager
+          import android.content.ContentValues
           import android.content.Context
-          import android.net.ConnectivityManager
-          import android.net.NetworkCapabilities
-          import android.net.Uri
+          import android.database.sqlite.SQLiteDatabase
+          import android.database.sqlite.SQLiteOpenHelper
+          import java.nio.ByteBuffer
+          import java.nio.ByteOrder
+
+          data class ShapeRecord(
+              val id: Long,
+              val name: String,
+              val notes: String,
+              val dominantColorName: String,
+              val dominantColorHex: Int,
+              val aspectRatio: Float,
+              val shapeEmbedding: FloatArray,
+              val colorHistogram: FloatArray,
+              val samplesCount: Int,
+              val timestamp: Long
+          )
+
+          class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, "shape_id_db.sqlite", null, 1) {
+
+              override fun onCreate(db: SQLiteDatabase) {
+                  db.execSQL("""
+                      CREATE TABLE shapes (
+                          id INTEGER PRIMARY KEY AUTOINCREMENT,
+                          name TEXT NOT NULL,
+                          notes TEXT NOT NULL,
+                          color_name TEXT NOT NULL,
+                          color_hex INTEGER NOT NULL,
+                          aspect_ratio REAL NOT NULL,
+                          shape_embedding BLOB NOT NULL,
+                          color_histogram BLOB NOT NULL,
+                          samples_count INTEGER NOT NULL DEFAULT 1,
+                          timestamp INTEGER NOT NULL
+                      )
+                  """.trimIndent())
+              }
+
+              override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+                  db.execSQL("DROP TABLE IF EXISTS shapes")
+                  onCreate(db)
+              }
+
+              fun insertShape(
+                  name: String,
+                  notes: String,
+                  colorName: String,
+                  colorHex: Int,
+                  aspectRatio: Float,
+                  shapeEmbedding: FloatArray,
+                  colorHistogram: FloatArray
+              ): Long {
+                  val db = writableDatabase
+                  val values = ContentValues().apply {
+                      put("name", name)
+                      put("notes", notes)
+                      put("color_name", colorName)
+                      put("color_hex", colorHex)
+                      put("aspect_ratio", aspectRatio)
+                      put("shape_embedding", floatArrayToByteArray(shapeEmbedding))
+                      put("color_histogram", floatArrayToByteArray(colorHistogram))
+                      put("samples_count", 1)
+                      put("timestamp", System.currentTimeMillis())
+                  }
+                  return db.insert("shapes", null, values)
+              }
+
+              // تحديث البصمة بإضافة زاوية جديدة لنفس الجسم (دمج المتجهات وإعادة تطبيعها)
+              fun reinforceShape(id: Long, newEmbedding: FloatArray, newColorHist: FloatArray) {
+                  val existing = getAllShapes().find { it.id == id } ?: return
+                  val n = existing.samplesCount.toFloat()
+
+                  val mergedShape = FloatArray(existing.shapeEmbedding.size) { i ->
+                      (existing.shapeEmbedding[i] * n + newEmbedding[i]) / (n + 1f)
+                  }
+                  val normShape = l2Normalize(mergedShape)
+
+                  val mergedColor = FloatArray(existing.colorHistogram.size) { i ->
+                      (existing.colorHistogram[i] * n + newColorHist[i]) / (n + 1f)
+                  }
+
+                  val db = writableDatabase
+                  val values = ContentValues().apply {
+                      put("shape_embedding", floatArrayToByteArray(normShape))
+                      put("color_histogram", floatArrayToByteArray(mergedColor))
+                      put("samples_count", existing.samplesCount + 1)
+                      put("timestamp", System.currentTimeMillis())
+                  }
+                  db.update("shapes", values, "id = ?", arrayOf(id.toString()))
+              }
+
+              fun deleteShape(id: Long) {
+                  writableDatabase.delete("shapes", "id = ?", arrayOf(id.toString()))
+              }
+
+              fun getAllShapes(): List<ShapeRecord> {
+                  val list = mutableListOf<ShapeRecord>()
+                  val cursor = readableDatabase.rawQuery("SELECT * FROM shapes ORDER BY timestamp DESC", null)
+                  cursor.use {
+                      while (it.moveToNext()) {
+                          list.add(
+                              ShapeRecord(
+                                  id = it.getLong(it.getColumnIndexOrThrow("id")),
+                                  name = it.getString(it.getColumnIndexOrThrow("name")),
+                                  notes = it.getString(it.getColumnIndexOrThrow("notes")),
+                                  dominantColorName = it.getString(it.getColumnIndexOrThrow("color_name")),
+                                  dominantColorHex = it.getInt(it.getColumnIndexOrThrow("color_hex")),
+                                  aspectRatio = it.getFloat(it.getColumnIndexOrThrow("aspect_ratio")),
+                                  shapeEmbedding = byteArrayToFloatArray(it.getBlob(it.getColumnIndexOrThrow("shape_embedding"))),
+                                  colorHistogram = byteArrayToFloatArray(it.getBlob(it.getColumnIndexOrThrow("color_histogram"))),
+                                  samplesCount = it.getInt(it.getColumnIndexOrThrow("samples_count")),
+                                  timestamp = it.getLong(it.getColumnIndexOrThrow("timestamp"))
+                              )
+                          )
+                      }
+                  }
+                  return list
+              }
+
+              private fun floatArrayToByteArray(floats: FloatArray): ByteArray {
+                  val buffer = ByteBuffer.allocate(floats.size * 4).order(ByteOrder.LITTLE_ENDIAN)
+                  for (f in floats) buffer.putFloat(f)
+                  return buffer.array()
+              }
+
+              private fun byteArrayToFloatArray(bytes: ByteArray): FloatArray {
+                  val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+                  val floats = FloatArray(bytes.size / 4)
+                  for (i in floats.indices) floats[i] = buffer.getFloat()
+                  return floats
+              }
+
+              private fun l2Normalize(vec: FloatArray): FloatArray {
+                  var sum = 0f
+                  for (v in vec) sum += v * v
+                  val norm = kotlin.math.sqrt(sum).coerceAtLeast(1e-8f)
+                  return FloatArray(vec.size) { i -> vec[i] / norm }
+              }
+          }
+          EOF
+
+          # ---------------------------------------------------------
+          # 2. ShapeVisionEngine.kt (محرك ONNX + استخراج التفاصيل البصرية الدقيقة)
+          # ---------------------------------------------------------
+          cat << 'EOF' > app/src/main/java/com/shahen/shapeid/ShapeVisionEngine.kt
+          package com.shahen.shapeid
+
+          import ai.onnxruntime.OnnxTensor
+          import ai.onnxruntime.OrtEnvironment
+          import ai.onnxruntime.OrtSession
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import java.nio.FloatBuffer
+          import kotlin.math.abs
+          import kotlin.math.max
+          import kotlin.math.min
+          import kotlin.math.sqrt
+
+          data class VisualAnalysisResult(
+              val shapeEmbedding: FloatArray,
+              val colorHistogram: FloatArray,
+              val dominantColorName: String,
+              val dominantColorHex: Int,
+              val aspectRatio: Float,
+              val sharpnessScore: Float,
+              val matchedRecord: ShapeRecord?,
+              val similarityScore: Float,
+              val shapeOnlyScore: Float,
+              val colorOnlyScore: Float
+          )
+
+          class ShapeVisionEngine(context: Context) {
+              private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
+              private val session: OrtSession
+
+              init {
+                  val modelBytes = context.assets.open("shape_embedder.onnx").readBytes()
+                  val options = OrtSession.SessionOptions().apply {
+                      setIntraOpNumThreads(4)
+                  }
+                  session = env.createSession(modelBytes, options)
+              }
+
+              fun analyzeObject(croppedBitmap: Bitmap, savedShapes: List<ShapeRecord>): VisualAnalysisResult {
+                  // 1. استخراج البصمة الشكلية العميقة عبر ONNX (960 بُعداً)
+                  val shapeEmb = extractShapeEmbedding(croppedBitmap)
+
+                  // 2. استخراج البصمة اللونية الدقيقة (توزيع الألوان داخل الجسم لتمييز الأفراد المتشابهين)
+                  val (colorHist, domName, domHex) = extractColorDetails(croppedBitmap)
+
+                  // 3. استخراج تفاصيل الشكل الهندسية والوضوح
+                  val aspectRatio = croppedBitmap.width.toFloat() / croppedBitmap.height.toFloat().coerceAtLeast(1f)
+                  val sharpness = computeEdgeSharpness(croppedBitmap)
+
+                  // 4. المطابقة الذكية الهجينة (75% للبصمة الشكلية + 25% للنمط اللوني الدقيق)
+                  var bestMatch: ShapeRecord? = null
+                  var bestTotalScore = 0f
+                  var bestShapeScore = 0f
+                  var bestColorScore = 0f
+
+                  for (record in savedShapes) {
+                      val shapeSim = cosineSimilarity(shapeEmb, record.shapeEmbedding)
+                      val colorSim = cosineSimilarity(colorHist, record.colorHistogram)
+                      val combined = (shapeSim * 0.75f) + (colorSim * 0.25f)
+
+                      if (combined > bestTotalScore) {
+                          bestTotalScore = combined
+                          bestShapeScore = shapeSim
+                          bestColorScore = colorSim
+                          bestMatch = record
+                      }
+                  }
+
+                  // عتبة التطابق الدقيق: يجب أن يتجاوز التطابق الكلي 80% والبصمة الشكلية 76%
+                  val isConfirmedMatch = bestMatch != null && bestTotalScore >= 0.80f && bestShapeScore >= 0.76f
+
+                  return VisualAnalysisResult(
+                      shapeEmbedding = shapeEmb,
+                      colorHistogram = colorHist,
+                      dominantColorName = domName,
+                      dominantColorHex = domHex,
+                      aspectRatio = aspectRatio,
+                      sharpnessScore = sharpness,
+                      matchedRecord = if (isConfirmedMatch) bestMatch else null,
+                      similarityScore = bestTotalScore,
+                      shapeOnlyScore = bestShapeScore,
+                      colorOnlyScore = bestColorScore
+                  )
+              }
+
+              private fun extractShapeEmbedding(bitmap: Bitmap): FloatArray {
+                  val resized = Bitmap.createScaledBitmap(bitmap, 224, 224, true)
+                  val pixels = IntArray(224 * 224)
+                  resized.getPixels(pixels, 0, 224, 0, 0, 224, 224)
+
+                  // NCHW format: [1, 3, 224, 224] بقيم [0.0 .. 1.0]
+                  val buffer = FloatBuffer.allocate(1 * 3 * 224 * 224)
+                  val stride = 224 * 224
+                  val data = FloatArray(3 * stride)
+
+                  for (i in 0 until stride) {
+                      val px = pixels[i]
+                      data[i] = ((px shr 16) and 0xFF) / 255.0f
+                      data[stride + i] = ((px shr 8) and 0xFF) / 255.0f
+                      data[2 * stride + i] = (px and 0xFF) / 255.0f
+                  }
+                  buffer.put(data)
+                  buffer.rewind()
+
+                  val inputTensor = OnnxTensor.createTensor(env, buffer, longArrayOf(1, 3, 224, 224))
+                  inputTensor.use { tensor ->
+                      session.run(mapOf("input" to tensor)).use { results ->
+                          val output = results[0].value as Array<FloatArray>
+                          return output[0]
+                      }
+                  }
+              }
+
+              // حساب هيستوغرام لوني رباعي الأبعاد (4x4x4 = 64 خانة) + اللون السائد بدقة
+              private fun extractColorDetails(bitmap: Bitmap): Triple<FloatArray, String, Int> {
+                  val small = Bitmap.createScaledBitmap(bitmap, 64, 64, true)
+                  val hist = FloatArray(64)
+                  var rSum = 0L
+                  var gSum = 0L
+                  var bSum = 0L
+                  var count = 0
+
+                  // التركيز على المنطقة الوسطى للجسم لتجاهل الخلفية المحيطة
+                  for (y in 8 until 56) {
+                      for (x in 8 until 56) {
+                          val px = small.getPixel(x, y)
+                          val r = (px shr 16) and 0xFF
+                          val g = (px shr 8) and 0xFF
+                          val b = px and 0xFF
+
+                          rSum += r
+                          gSum += g
+                          bSum += b
+                          count++
+
+                          val rBin = r / 64
+                          val gBin = g / 64
+                          val bBin = b / 64
+                          val idx = (rBin * 16) + (gBin * 4) + bBin
+                          hist[idx] += 1f
+                      }
+                  }
+
+                  var normSum = 0f
+                  for (v in hist) normSum += v * v
+                  val norm = sqrt(normSum).coerceAtLeast(1e-8f)
+                  for (i in hist.indices) hist[i] /= norm
+
+                  val avgR = (rSum / count).toInt()
+                  val avgG = (gSum / count).toInt()
+                  val avgB = (bSum / count).toInt()
+                  val avgColor = Color.rgb(avgR, avgG, avgB)
+
+                  return Triple(hist, classifyArabicColorName(avgR, avgG, avgB), avgColor)
+              }
+
+              private fun classifyArabicColorName(r: Int, g: Int, b: Int): String {
+                  val hsv = FloatArray(3)
+                  Color.RGBToHSV(r, g, b, hsv)
+                  val hue = hsv[0]
+                  val sat = hsv[1]
+                  val valBrightness = hsv[2]
+
+                  if (valBrightness < 0.22f) return "أسود / داكن جداً"
+                  if (sat < 0.16f && valBrightness > 0.78f) return "أبيض / فاتح جداً"
+                  if (sat < 0.20f) return "رمادي"
+
+                  return when {
+                      hue < 18f || hue >= 340f -> "أحمر / بني محمر"
+                      hue < 42f -> "برتقالي / بني"
+                      hue < 68f -> "أصفر / ذهبي"
+                      hue < 160f -> "أخضر"
+                      hue < 200f -> "سماوي / فيروزي"
+                      hue < 255f -> "أزرق"
+                      hue < 300f -> "بنفسجي"
+                      else -> "وردي"
+                  }
+              }
+
+              // قياس حدة التفاصيل والنسيج السطحي للجسم
+              private fun computeEdgeSharpness(bitmap: Bitmap): Float {
+                  val small = Bitmap.createScaledBitmap(bitmap, 64, 64, true)
+                  var diffSum = 0f
+                  var samples = 0
+                  for (y in 1 until 63) {
+                      for (x in 1 until 63) {
+                          val c = small.getPixel(x, y) and 0xFF
+                          val r = small.getPixel(x + 1, y) and 0xFF
+                          val d = small.getPixel(x, y + 1) and 0xFF
+                          diffSum += abs(c - r) + abs(c - d)
+                          samples++
+                      }
+                  }
+                  return (diffSum / samples.coerceAtLeast(1)).coerceIn(0f, 100f)
+              }
+
+              private fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {
+                  if (a.size != b.size) return 0f
+                  var dot = 0f
+                  var normA = 0f
+                  var normB = 0f
+                  for (i in a.indices) {
+                      dot += a[i] * b[i]
+                      normA += a[i] * a[i]
+                      normB += b[i] * b[i]
+                  }
+                  val denom = sqrt(normA) * sqrt(normB)
+                  return if (denom > 0f) (dot / denom).coerceIn(0f, 1f) else 0f
+              }
+
+              fun close() {
+                  session.close()
+              }
+          }
+          EOF
+
+          # ---------------------------------------------------------
+          # 3. MainActivity.kt (الواجهة الكاملة + إطار تحديد الشكل + الحفظ والمطابقة الفورية)
+          # ---------------------------------------------------------
+          cat << 'EOF' > app/src/main/java/com/shahen/shapeid/MainActivity.kt
+          package com.shahen.shapeid
+
+          import android.Manifest
+          import android.content.pm.PackageManager
+          import android.graphics.Bitmap
+          import android.graphics.Matrix
           import android.os.Bundle
-          import android.os.Environment
-          import android.os.StatFs
+          import android.util.Size
           import androidx.activity.ComponentActivity
           import androidx.activity.compose.rememberLauncherForActivityResult
           import androidx.activity.compose.setContent
           import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.camera.core.CameraSelector
+          import androidx.camera.core.ImageAnalysis
+          import androidx.camera.core.ImageProxy
+          import androidx.camera.core.Preview
+          import androidx.camera.lifecycle.ProcessCameraProvider
+          import androidx.camera.view.PreviewView
+          import androidx.compose.foundation.Canvas
           import androidx.compose.foundation.background
-          import androidx.compose.foundation.layout.Arrangement
-          import androidx.compose.foundation.layout.Box
-          import androidx.compose.foundation.layout.Column
-          import androidx.compose.foundation.layout.PaddingValues
-          import androidx.compose.foundation.layout.Row
-          import androidx.compose.foundation.layout.Spacer
-          import androidx.compose.foundation.layout.fillMaxSize
-          import androidx.compose.foundation.layout.fillMaxWidth
-          import androidx.compose.foundation.layout.height
-          import androidx.compose.foundation.layout.padding
-          import androidx.compose.foundation.layout.width
+          import androidx.compose.foundation.border
+          import androidx.compose.foundation.layout.*
           import androidx.compose.foundation.lazy.LazyColumn
           import androidx.compose.foundation.lazy.items
+          import androidx.compose.foundation.shape.CircleShape
           import androidx.compose.foundation.shape.RoundedCornerShape
           import androidx.compose.material.icons.Icons
+          import androidx.compose.material.icons.filled.Add
           import androidx.compose.material.icons.filled.CheckCircle
-          import androidx.compose.material.icons.filled.Download
-          import androidx.compose.material.icons.filled.Error
-          import androidx.compose.material.icons.filled.FolderOpen
-          import androidx.compose.material.icons.filled.Key
-          import androidx.compose.material.icons.filled.PlayArrow
-          import androidx.compose.material.icons.filled.Send
-          import androidx.compose.material3.Button
-          import androidx.compose.material3.Card
-          import androidx.compose.material3.CardDefaults
-          import androidx.compose.material3.ExperimentalMaterial3Api
-          import androidx.compose.material3.HorizontalDivider
-          import androidx.compose.material3.Icon
-          import androidx.compose.material3.LinearProgressIndicator
-          import androidx.compose.material3.MaterialTheme
-          import androidx.compose.material3.OutlinedButton
-          import androidx.compose.material3.OutlinedTextField
-          import androidx.compose.material3.Scaffold
-          import androidx.compose.material3.Surface
-          import androidx.compose.material3.Text
-          import androidx.compose.material3.TopAppBar
-          import androidx.compose.runtime.Composable
-          import androidx.compose.runtime.LaunchedEffect
-          import androidx.compose.runtime.getValue
-          import androidx.compose.runtime.mutableFloatStateOf
-          import androidx.compose.runtime.mutableStateListOf
-          import androidx.compose.runtime.mutableStateOf
-          import androidx.compose.runtime.remember
-          import androidx.compose.runtime.rememberCoroutineScope
-          import androidx.compose.runtime.setValue
+          import androidx.compose.material.icons.filled.Delete
+          import androidx.compose.material.icons.filled.List
+          import androidx.compose.material.icons.filled.Refresh
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
           import androidx.compose.ui.Alignment
           import androidx.compose.ui.Modifier
+          import androidx.compose.ui.geometry.Offset
           import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.graphics.drawscope.Stroke
           import androidx.compose.ui.platform.LocalContext
-          import androidx.compose.ui.text.font.FontFamily
+          import androidx.compose.ui.platform.LocalLifecycleOwner
           import androidx.compose.ui.text.font.FontWeight
-          import androidx.compose.ui.text.input.PasswordVisualTransformation
           import androidx.compose.ui.unit.dp
           import androidx.compose.ui.unit.sp
-          import kotlinx.coroutines.Dispatchers
-          import kotlinx.coroutines.launch
-          import kotlinx.coroutines.withContext
-          import org.json.JSONArray
-          import org.json.JSONObject
-          import java.io.BufferedInputStream
-          import java.io.BufferedReader
-          import java.io.File
-          import java.io.FileInputStream
-          import java.io.FileOutputStream
-          import java.io.InputStreamReader
-          import java.io.OutputStreamWriter
-          import java.net.HttpURLConnection
-          import java.net.URL
-          import java.text.SimpleDateFormat
-          import java.util.Date
-          import java.util.Locale
-
-          object LlamaNativeBridge {
-              private var libraryLoaded = false
-
-              init {
-                  try {
-                      System.loadLibrary("llama_jni")
-                      libraryLoaded = true
-                  } catch (_: UnsatisfiedLinkError) {
-                      libraryLoaded = false
-                  }
-              }
-
-              fun isNativeAvailable(): Boolean = libraryLoaded
-
-              @JvmStatic
-              external fun nativeInitModel(modelPath: String, threads: Int): Boolean
-
-              @JvmStatic
-              external fun nativeGenerate(prompt: String, maxTokens: Int): String
-
-              @JvmStatic
-              external fun nativeRelease()
-          }
-
-          data class AgentLogEntry(
-              val id: Long,
-              val time: String,
-              val role: String,
-              val title: String,
-              val detail: String,
-              val isError: Boolean = false
-          )
-
-          data class ToolExecutionResult(
-              val ok: Boolean,
-              val tool: String,
-              val output: String,
-              val errorCode: String? = null
-          )
+          import androidx.compose.ui.viewinterop.AndroidView
+          import androidx.core.content.ContextCompat
+          import java.util.concurrent.Executors
+          import kotlin.math.min
 
           class MainActivity : ComponentActivity() {
+              private lateinit var dbHelper: DatabaseHelper
+              private lateinit var visionEngine: ShapeVisionEngine
+
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
+                  dbHelper = DatabaseHelper(this)
+                  visionEngine = ShapeVisionEngine(this)
+
                   setContent {
-                      MaterialTheme {
-                          Surface(
-                              modifier = Modifier.fillMaxSize(),
-                              color = MaterialTheme.colorScheme.background
-                          ) {
-                              GeminiAgentCommanderScreen()
-                          }
+                      MaterialTheme(colorScheme = darkColorScheme()) {
+                          ShapeIdApp(dbHelper, visionEngine)
                       }
                   }
               }
 
               override fun onDestroy() {
-                  if (LlamaNativeBridge.isNativeAvailable()) {
-                      try {
-                          LlamaNativeBridge.nativeRelease()
-                      } catch (_: Throwable) {
-                      }
-                  }
                   super.onDestroy()
+                  visionEngine.close()
               }
           }
 
-          private const val PREFS_NAME = "gemini_agent_prefs"
-          private const val KEY_GEMINI_API = "gemini_api_key"
-          private const val KEY_GEMINI_MODEL = "gemini_model_name"
-          private const val KEY_GGUF_URL = "gguf_download_url"
-          private const val KEY_ACTIVE_GGUF_PATH = "active_gguf_model_path"
-          private const val KEY_ACTIVE_GGUF_NAME = "active_gguf_model_name"
-
           @OptIn(ExperimentalMaterial3Api::class)
           @Composable
-          fun GeminiAgentCommanderScreen() {
+          fun ShapeIdApp(dbHelper: DatabaseHelper, engine: ShapeVisionEngine) {
               val context = LocalContext.current
-              val scope = rememberCoroutineScope()
-              val prefs = remember { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
-
-              var geminiApiKey by remember {
-                  mutableStateOf(prefs.getString(KEY_GEMINI_API, "") ?: "")
-              }
-              var geminiModel by remember {
-                  mutableStateOf(prefs.getString(KEY_GEMINI_MODEL, "gemini-2.5-flash") ?: "gemini-2.5-flash")
-              }
-              var ggufUrl by remember {
+              var hasCameraPermission by remember {
                   mutableStateOf(
-                      prefs.getString(
-                          KEY_GGUF_URL,
-                          "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf"
-                      ) ?: ""
-                  )
-              }
-              var activeModelPath by remember {
-                  mutableStateOf(prefs.getString(KEY_ACTIVE_GGUF_PATH, "") ?: "")
-              }
-              var activeModelName by remember {
-                  mutableStateOf(prefs.getString(KEY_ACTIVE_GGUF_NAME, "غير مثبت") ?: "غير مثبت")
-              }
-              var engineReady by remember { mutableStateOf(false) }
-
-              var userCommandInput by remember {
-                  mutableStateOf("اذهب وافحص حالة التطبيق والذاكرة والملفات المحلية ثم أخبرني إن كان هناك أي خلل.")
-              }
-
-              var isBusy by remember { mutableStateOf(false) }
-              var downloadProgress by remember { mutableFloatStateOf(0f) }
-              var isDownloading by remember { mutableStateOf(false) }
-
-              val logs = remember { mutableStateListOf<AgentLogEntry>() }
-
-              fun appendLog(role: String, title: String, detail: String, isError: Boolean = false) {
-                  val stamp = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
-                  logs.add(
-                      0,
-                      AgentLogEntry(
-                          id = System.nanoTime(),
-                          time = stamp,
-                          role = role,
-                          title = title,
-                          detail = detail,
-                          isError = isError
-                      )
+                      ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
                   )
               }
 
-              suspend fun ensureLocalModelInitialized(path: String): Boolean = withContext(Dispatchers.IO) {
-                  if (path.isBlank()) return@withContext false
-                  val f = File(path)
-                  if (!f.exists() || f.length() < 8L) return@withContext false
-                  if (!LlamaNativeBridge.isNativeAvailable()) return@withContext false
-                  try {
-                      LlamaNativeBridge.nativeInitModel(f.absolutePath, 4)
-                  } catch (_: Throwable) {
-                      false
-                  }
-              }
+              val permissionLauncher = rememberLauncherForActivityResult(
+                  ActivityResultContracts.RequestPermission()
+              ) { granted -> hasCameraPermission = granted }
 
               LaunchedEffect(Unit) {
-                  val modelFile = if (activeModelPath.isNotBlank()) File(activeModelPath) else null
-                  val exists = modelFile != null && modelFile.exists() && modelFile.length() > 0
-                  val loaded = if (exists) ensureLocalModelInitialized(modelFile!!.absolutePath) else false
-                  engineReady = loaded
-                  appendLog(
-                      role = "SYSTEM",
-                      title = "جاهز للتشغيل",
-                      detail = if (exists) {
-                          "مفتاح النموذج المحلي: ${modelFile!!.name} (${formatBytes(modelFile.length())})\n" +
-                              "محرك llama.cpp: ${if (loaded) "محمّل وجاهز للاستدلال" else "الملف موجود؛ تأكد من تهيئة JNI"}"
-                      } else {
-                          "لم يتم تثبيت نموذج GGUF كمفتاح نشط بعد. يمكنك تنزيله أو اختيار ملف محلي."
-                      }
-                  )
+                  if (!hasCameraPermission) {
+                      permissionLauncher.launch(Manifest.permission.CAMERA)
+                  }
               }
 
-              val pickLocalGgufLauncher = rememberLauncherForActivityResult(
-                  contract = ActivityResultContracts.GetContent()
-              ) { uri: Uri? ->
-                  if (uri != null) {
-                      scope.launch {
-                          isBusy = true
-                          downloadProgress = 0f
-                          isDownloading = true
-                          try {
-                              val installed = installGgufFromUri(
-                                  context = context,
-                                  uri = uri,
-                                  onProgress = { p -> downloadProgress = p }
-                              )
-                              val loaded = ensureLocalModelInitialized(installed.absolutePath)
-                              prefs.edit()
-                                  .putString(KEY_ACTIVE_GGUF_PATH, installed.absolutePath)
-                                  .putString(KEY_ACTIVE_GGUF_NAME, installed.name)
-                                  .apply()
-                              activeModelPath = installed.absolutePath
-                              activeModelName = installed.name
-                              engineReady = loaded
-                              appendLog(
-                                  role = "MODEL_KEY",
-                                  title = "تم تثبيت النموذج كمفتاح نشط",
-                                  detail = "الاسم: ${installed.name}\nالحجم: ${formatBytes(installed.length())}\nالمسار: ${installed.absolutePath}\nحالة المحرك المحلي: ${if (loaded) "جاهز" else "غير مهيأ"}"
-                              )
-                          } catch (e: Exception) {
-                              appendLog(
-                                  role = "ERROR",
-                                  title = "فشل تثبيت ملف GGUF المحلي",
-                                  detail = e.message ?: "خطأ غير معروف",
-                                  isError = true
-                              )
-                          } finally {
-                              isDownloading = false
-                              isBusy = false
-                          }
+              var savedShapes by remember { mutableStateOf(dbHelper.getAllShapes()) }
+              var latestAnalysis by remember { mutableStateOf<VisualAnalysisResult?>(null) }
+              var boxScale by remember { mutableFloatStateOf(0.55f) } // حجم مربع التركيز القابل للتعديل
+              var showSaveDialog by remember { mutableStateOf(false) }
+              var showLibrarySheet by remember { mutableStateOf(false) }
+              var isPaused by remember { mutableStateOf(false) }
+
+              if (!hasCameraPermission) {
+                  Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                      Button(onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) }) {
+                          Text("تفعيل الكاميرا للتعرف على الأشكال")
                       }
                   }
+                  return
               }
 
               Scaffold(
                   topBar = {
                       TopAppBar(
                           title = {
-                              Text(
-                                  text = "Gemini Agent + GGUF Key",
-                                  fontWeight = FontWeight.Bold
-                              )
+                              Column {
+                                  Text("مُميّز الأشكال الفردية", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                                  Text(
+                                      "البصمات المحفوظة: ${savedShapes.size}",
+                                      fontSize = 12.sp,
+                                      color = Color(0xFF90CAF9)
+                                  )
+                              }
+                          },
+                          actions = {
+                              IconButton(onClick = { showLibrarySheet = true }) {
+                                  Icon(Icons.Default.List, contentDescription = "قاعدة البصمات")
+                              }
                           }
                       )
                   }
-              ) { paddingValues ->
-                  LazyColumn(
+              ) { padding ->
+                  Column(
                       modifier = Modifier
                           .fillMaxSize()
-                          .padding(paddingValues)
-                          .padding(horizontal = 12.dp),
-                      contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp),
-                      verticalArrangement = Arrangement.spacedBy(10.dp)
+                          .padding(padding)
                   ) {
-                      item {
-                          Card(
-                              colors = CardDefaults.cardColors(
-                                  containerColor = MaterialTheme.colorScheme.surfaceVariant
-                              ),
-                              modifier = Modifier.fillMaxWidth()
-                          ) {
-                              Column(
-                                  modifier = Modifier.padding(12.dp),
-                                  verticalArrangement = Arrangement.spacedBy(8.dp)
-                              ) {
-                                  Row(verticalAlignment = Alignment.CenterVertically) {
-                                      Icon(Icons.Default.Key, contentDescription = null)
-                                      Spacer(Modifier.width(6.dp))
-                                      Text(
-                                          text = "1. إعداد عقل Gemini ومفتاح النموذج المحلي (GGUF)",
-                                          fontWeight = FontWeight.Bold
-                                      )
-                                  }
-
-                                  OutlinedTextField(
-                                      value = geminiApiKey,
-                                      onValueChange = {
-                                          geminiApiKey = it
-                                          prefs.edit().putString(KEY_GEMINI_API, it.trim()).apply()
-                                      },
-                                      label = { Text("Gemini API Key") },
-                                      visualTransformation = PasswordVisualTransformation(),
-                                      singleLine = true,
-                                      modifier = Modifier.fillMaxWidth()
-                                  )
-
-                                  OutlinedTextField(
-                                      value = geminiModel,
-                                      onValueChange = {
-                                          geminiModel = it
-                                          prefs.edit().putString(KEY_GEMINI_MODEL, it.trim()).apply()
-                                      },
-                                      label = { Text("اسم نموذج Gemini (مثال: gemini-2.5-flash)") },
-                                      singleLine = true,
-                                      modifier = Modifier.fillMaxWidth()
-                                  )
-
-                                  OutlinedTextField(
-                                      value = ggufUrl,
-                                      onValueChange = {
-                                          ggufUrl = it
-                                          prefs.edit().putString(KEY_GGUF_URL, it.trim()).apply()
-                                      },
-                                      label = { Text("رابط تنزيل ملف النموذج (.gguf)") },
-                                      modifier = Modifier.fillMaxWidth()
-                                  )
-
-                                  Row(
-                                      modifier = Modifier.fillMaxWidth(),
-                                      horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                  ) {
-                                      Button(
-                                          enabled = !isBusy && ggufUrl.isNotBlank(),
-                                          onClick = {
-                                              scope.launch {
-                                                  isBusy = true
-                                                  isDownloading = true
-                                                  downloadProgress = 0f
-                                                  try {
-                                                      val installed = downloadAndInstallGguf(
-                                                          context = context,
-                                                          urlStr = cleanEndpointString(ggufUrl),
-                                                          onProgress = { p -> downloadProgress = p }
-                                                      )
-                                                      val loaded = ensureLocalModelInitialized(installed.absolutePath)
-                                                      prefs.edit()
-                                                          .putString(KEY_ACTIVE_GGUF_PATH, installed.absolutePath)
-                                                          .putString(KEY_ACTIVE_GGUF_NAME, installed.name)
-                                                          .apply()
-                                                      activeModelPath = installed.absolutePath
-                                                      activeModelName = installed.name
-                                                      engineReady = loaded
-                                                      appendLog(
-                                                          role = "MODEL_KEY",
-                                                          title = "تم تنزيل النموذج وتثبيته كمفتاح نشط",
-                                                          detail = "الملف: ${installed.name}\nالحجم: ${formatBytes(installed.length())}\nالتحقق من رأس GGUF: سليم\nالمسار: ${installed.absolutePath}\nمحرك llama.cpp: ${if (loaded) "جاهز" else "غير مهيأ"}"
-                                                      )
-                                                  } catch (e: Exception) {
-                                                      appendLog(
-                                                          role = "ERROR",
-                                                          title = "فشل تنزيل/تثبيت نموذج GGUF",
-                                                          detail = e.message ?: "خطأ أثناء التنزيل",
-                                                          isError = true
-                                                      )
-                                                  } finally {
-                                                      isDownloading = false
-                                                      isBusy = false
-                                                  }
-                                              }
-                                          },
-                                          modifier = Modifier.weight(1f)
-                                      ) {
-                                          Icon(Icons.Default.Download, contentDescription = null)
-                                          Spacer(Modifier.width(4.dp))
-                                          Text("تنزيل وتثبيت")
-                                      }
-
-                                      OutlinedButton(
-                                          enabled = !isBusy,
-                                          onClick = { pickLocalGgufLauncher.launch("*/*") },
-                                          modifier = Modifier.weight(1f)
-                                      ) {
-                                          Icon(Icons.Default.FolderOpen, contentDescription = null)
-                                          Spacer(Modifier.width(4.dp))
-                                          Text("اختيار ملف")
-                                      }
-                                  }
-
-                                  if (isDownloading) {
-                                      LinearProgressIndicator(
-                                          progress = { downloadProgress.coerceIn(0f, 1f) },
-                                          modifier = Modifier.fillMaxWidth()
-                                      )
-                                      Text(
-                                          text = "جاري التثبيت: ${(downloadProgress * 100).toInt()}%",
-                                          fontSize = 12.sp
-                                      )
-                                  }
-
-                                  val activeFileValid = activeModelPath.isNotBlank() && File(activeModelPath).exists()
-                                  Row(
-                                      verticalAlignment = Alignment.CenterVertically,
-                                      horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                  ) {
-                                      Icon(
-                                          imageVector = if (activeFileValid) Icons.Default.CheckCircle else Icons.Default.Error,
-                                          contentDescription = null,
-                                          tint = if (activeFileValid) Color(0xFF1B5E20) else Color(0xFFB71C1C)
-                                      )
-                                      Text(
-                                          text = "مفتاح النموذج المحلي: $activeModelName${if (engineReady) " (نشط في المحرك)" else ""}",
-                                          fontWeight = FontWeight.SemiBold,
-                                          fontSize = 13.sp
-                                      )
-                                  }
+                      // 1. منطقة الكاميرا الحية + مربع استهداف الجسم
+                      Box(
+                          modifier = Modifier
+                              .weight(1f)
+                              .fillMaxWidth()
+                      ) {
+                          CameraPreviewWithAnalyzer(
+                              boxScale = boxScale,
+                              isPaused = isPaused,
+                              onFrameAnalyzed = { cropped ->
+                                  val result = engine.analyzeObject(cropped, savedShapes)
+                                  latestAnalysis = result
                               }
-                          }
-                      }
-
-                      item {
-                          Card(modifier = Modifier.fillMaxWidth()) {
-                              Column(
-                                  modifier = Modifier.padding(12.dp),
-                                  verticalArrangement = Arrangement.spacedBy(8.dp)
-                              ) {
-                                  Text(
-                                      text = "2. تحاور مع Gemini ليأمر الوكيل بالداخل ويصحّح أخطاءه",
-                                      fontWeight = FontWeight.Bold
-                                  )
-
-                                  OutlinedTextField(
-                                      value = userCommandInput,
-                                      onValueChange = { userCommandInput = it },
-                                      label = { Text("اكتب طلبك أو أمر الفحص لـ Gemini") },
-                                      minLines = 2,
-                                      maxLines = 4,
-                                      modifier = Modifier.fillMaxWidth()
-                                  )
-
-                                  Row(
-                                      modifier = Modifier.fillMaxWidth(),
-                                      horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                  ) {
-                                      Button(
-                                          enabled = !isBusy && geminiApiKey.isNotBlank() && userCommandInput.isNotBlank(),
-                                          onClick = {
-                                              val goal = userCommandInput.trim()
-                                              val key = cleanEndpointString(geminiApiKey)
-                                              val model = cleanEndpointString(geminiModel).ifBlank { "gemini-2.5-flash" }
-                                              scope.launch {
-                                                  isBusy = true
-                                                  try {
-                                                      runCommanderLoop(
-                                                          context = context,
-                                                          apiKey = key,
-                                                          geminiModel = model,
-                                                          userGoal = goal,
-                                                          activeGgufPath = activeModelPath,
-                                                          onEnsureEngine = { p ->
-                                                              val ok = ensureLocalModelInitialized(p)
-                                                              engineReady = ok
-                                                              ok
-                                                          },
-                                                          onLog = { r, t, d, err -> appendLog(r, t, d, err) }
-                                                      )
-                                                  } catch (e: Exception) {
-                                                      appendLog(
-                                                          role = "ERROR",
-                                                          title = "توقفت حلقة الوكيل بسبب خطأ",
-                                                          detail = e.message ?: "خطأ غير معروف",
-                                                          isError = true
-                                                      )
-                                                  } finally {
-                                                      isBusy = false
-                                                  }
-                                              }
-                                          },
-                                          modifier = Modifier.weight(1f)
-                                      ) {
-                                          Icon(Icons.Default.Send, contentDescription = null)
-                                          Spacer(Modifier.width(4.dp))
-                                          Text("أرسل وأمِر الوكيل")
-                                      }
-
-                                      OutlinedButton(
-                                          enabled = !isBusy,
-                                          onClick = {
-                                              scope.launch {
-                                                  isBusy = true
-                                                  try {
-                                                      val res = executeLocalTool(
-                                                          context = context,
-                                                          toolName = "inspect_app_and_model",
-                                                          args = JSONObject(),
-                                                          activeGgufPath = activeModelPath,
-                                                          onEnsureEngine = { p ->
-                                                              val ok = ensureLocalModelInitialized(p)
-                                                              engineReady = ok
-                                                              ok
-                                                          }
-                                                      )
-                                                      appendLog(
-                                                          role = "EXECUTOR",
-                                                          title = "فحص مباشر داخل التطبيق",
-                                                          detail = res.output,
-                                                          isError = !res.ok
-                                                      )
-                                                  } finally {
-                                                      isBusy = false
-                                                  }
-                                              }
-                                          }
-                                      ) {
-                                          Icon(Icons.Default.PlayArrow, contentDescription = null)
-                                          Spacer(Modifier.width(4.dp))
-                                          Text("فحص")
-                                      }
-
-                                      OutlinedButton(
-                                          enabled = !isBusy && userCommandInput.isNotBlank(),
-                                          onClick = {
-                                              scope.launch {
-                                                  isBusy = true
-                                                  try {
-                                                      val args = JSONObject()
-                                                          .put("prompt", userCommandInput.trim())
-                                                          .put("max_tokens", 200)
-                                                      val res = executeLocalTool(
-                                                          context = context,
-                                                          toolName = "run_local_gguf",
-                                                          args = args,
-                                                          activeGgufPath = activeModelPath,
-                                                          onEnsureEngine = { p ->
-                                                              val ok = ensureLocalModelInitialized(p)
-                                                              engineReady = ok
-                                                              ok
-                                                          }
-                                                      )
-                                                      appendLog(
-                                                          role = "LOCAL_GGUF",
-                                                          title = "تشغيل مباشر لنموذج GGUF",
-                                                          detail = res.output,
-                                                          isError = !res.ok
-                                                      )
-                                                  } finally {
-                                                      isBusy = false
-                                                  }
-                                              }
-                                          }
-                                      ) {
-                                          Text("GGUF")
-                                      }
-                                  }
-                              }
-                          }
-                      }
-
-                      item {
-                          Text(
-                              text = "3. سجل الأوامر والتنفيذ والتصحيح (${logs.size})",
-                              fontWeight = FontWeight.Bold
                           )
+
+                          // رسم إطار استهداف الجسم على الشاشة
+                          val isMatched = latestAnalysis?.matchedRecord != null
+                          val frameColor = if (isMatched) Color(0xFF00E676) else Color(0xFFFFD54F)
+
+                          Canvas(modifier = Modifier.fillMaxSize()) {
+                              val minDim = min(size.width, size.height)
+                              val boxSize = minDim * boxScale
+                              val left = (size.width - boxSize) / 2f
+                              val top = (size.height - boxSize) / 2f
+
+                              drawRect(
+                                  color = frameColor,
+                                  topLeft = Offset(left, top),
+                                  size = androidx.compose.ui.geometry.Size(boxSize, boxSize),
+                                  style = Stroke(width = 6f)
+                              )
+                          }
+
+                          // شريط التحكم بحجم إطار التركيز (لتكبيره للأجسام الكبيرة أو تصغيره للصغيرة)
+                          Column(
+                              modifier = Modifier
+                                  .align(Alignment.BottomCenter)
+                                  .fillMaxWidth()
+                                  .background(Color.Black.copy(alpha = 0.55f))
+                                  .padding(horizontal = 16.dp, vertical = 6.dp)
+                          ) {
+                              Row(
+                                  verticalAlignment = Alignment.CenterVertically,
+                                  horizontalArrangement = Arrangement.SpaceBetween,
+                                  modifier = Modifier.fillMaxWidth()
+                              ) {
+                                  Text("حجم إطار التقاط الجسم", fontSize = 12.sp, color = Color.White)
+                                  Text("${(boxScale * 100).toInt()}%", fontSize = 12.sp, color = Color(0xFF81D4FA))
+                              }
+                              Slider(
+                                  value = boxScale,
+                                  onValueChange = { boxScale = it },
+                                  valueRange = 0.25f..0.85f
+                              )
+                          }
                       }
 
-                      items(logs, key = { it.id }) { item ->
-                          Card(
-                              colors = CardDefaults.cardColors(
-                                  containerColor = if (item.isError) Color(0xFFFFEBEE) else MaterialTheme.colorScheme.surfaceVariant
-                              ),
-                              modifier = Modifier.fillMaxWidth()
-                          ) {
-                              Column(modifier = Modifier.padding(10.dp)) {
-                                  Row(
-                                      modifier = Modifier.fillMaxWidth(),
-                                      horizontalArrangement = Arrangement.SpaceBetween
-                                  ) {
-                                      Text(
-                                          text = "[${item.role}]${item.title}",
-                                          fontWeight = FontWeight.Bold,
-                                          fontSize = 13.sp,
-                                          color = if (item.isError) Color(0xFFB71C1C) else MaterialTheme.colorScheme.primary
-                                      )
-                                      Text(
-                                          text = item.time,
-                                          fontSize = 11.sp
-                                      )
-                                  }
-                                  Spacer(Modifier.height(4.dp))
-                                  HorizontalDivider()
-                                  Spacer(Modifier.height(4.dp))
-                                  Box(
-                                      modifier = Modifier
-                                          .fillMaxWidth()
-                                          .background(
-                                              color = Color.Black.copy(alpha = 0.04f),
-                                              shape = RoundedCornerShape(6.dp)
+                      // 2. بطاقة التفاصيل والتحليل الفوري للجسم المرصود
+                      Surface(
+                          color = Color(0xFF1A1C1E),
+                          shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+                          modifier = Modifier.fillMaxWidth()
+                      ) {
+                          Column(modifier = Modifier.padding(16.dp)) {
+                              val res = latestAnalysis
+                              if (res != null) {
+                                  val matched = res.matchedRecord
+                                  if (matched != null) {
+                                      Row(verticalAlignment = Alignment.CenterVertically) {
+                                          Icon(
+                                              Icons.Default.CheckCircle,
+                                              contentDescription = null,
+                                              tint = Color(0xFF00E676),
+                                              modifier = Modifier.size(28.dp)
                                           )
-                                          .padding(8.dp)
-                                  ) {
+                                          Spacer(Modifier.width(8.dp))
+                                          Column(modifier = Modifier.weight(1f)) {
+                                              Text(
+                                                  text = "تم التعرف عليه: ${matched.name}",
+                                                  fontWeight = FontWeight.Bold,
+                                                  fontSize = 18.sp,
+                                                  color = Color(0xFF00E676)
+                                              )
+                                              if (matched.notes.isNotBlank()) {
+                                                  Text(matched.notes, fontSize = 13.sp, color = Color.LightGray)
+                                              }
+                                          }
+                                          Text(
+                                              text = "${(res.similarityScore * 100).toInt()}%",
+                                              fontWeight = FontWeight.Bold,
+                                              fontSize = 20.sp,
+                                              color = Color(0xFF00E676)
+                                          )
+                                      }
+                                  } else {
                                       Text(
-                                          text = item.detail,
-                                          fontSize = 12.sp,
-                                          fontFamily = FontFamily.Monospace
+                                          text = "جسم جديد / غير مطابق للبصمات المسجلة",
+                                          fontWeight = FontWeight.Bold,
+                                          fontSize = 16.sp,
+                                          color = Color(0xFFFFD54F)
                                       )
+                                      if (savedShapes.isNotEmpty()) {
+                                          Text(
+                                              text = "أقرب تشابه: ${(res.similarityScore * 100).toInt()}% (شكل ${(res.shapeOnlyScore * 100).toInt()}% | لون ${(res.colorOnlyScore * 100).toInt()}%)",
+                                              fontSize = 12.sp,
+                                              color = Color.Gray
+                                          )
+                                      }
+                                  }
+
+                                  Spacer(Modifier.height(10.dp))
+
+                                  // تفاصيل الخصائص المستخرجة لحظياً من الجسم
+                                  Row(
+                                      modifier = Modifier.fillMaxWidth(),
+                                      horizontalArrangement = Arrangement.SpaceBetween,
+                                      verticalAlignment = Alignment.CenterVertically
+                                  ) {
+                                      Row(verticalAlignment = Alignment.CenterVertically) {
+                                          Box(
+                                              modifier = Modifier
+                                                  .size(16.dp)
+                                                  .background(Color(res.dominantColorHex), CircleShape)
+                                                  .border(1.dp, Color.White, CircleShape)
+                                          )
+                                          Spacer(Modifier.width(6.dp))
+                                          Text("اللون: ${res.dominantColorName}", fontSize = 13.sp)
+                                      }
+                                      Text(
+                                          "نسيج التفاصيل: ${res.sharpnessScore.toInt()}",
+                                          fontSize = 13.sp,
+                                          color = Color(0xFFB0BEC5)
+                                      )
+                                  }
+
+                                  Spacer(Modifier.height(14.dp))
+
+                                  // أزرار الإجراءات: تسجيل كبصمة جديدة أو تعزيز زاوية إضافية لجسم معروف
+                                  Row(
+                                      modifier = Modifier.fillMaxWidth(),
+                                      horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                  ) {
+                                      Button(
+                                          onClick = {
+                                              isPaused = true
+                                              showSaveDialog = true
+                                          },
+                                          modifier = Modifier.weight(1f),
+                                          colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1976D2))
+                                      ) {
+                                          Icon(Icons.Default.Add, contentDescription = null)
+                                          Spacer(Modifier.width(4.dp))
+                                          Text("حفظ كبصمة جديدة")
+                                      }
+
+                                      if (matched != null) {
+                                          OutlinedButton(
+                                              onClick = {
+                                                  dbHelper.reinforceShape(
+                                                      matched.id,
+                                                      res.shapeEmbedding,
+                                                      res.colorHistogram
+                                                  )
+                                                  savedShapes = dbHelper.getAllShapes()
+                                              },
+                                              modifier = Modifier.weight(1f)
+                                          ) {
+                                              Icon(Icons.Default.Refresh, contentDescription = null)
+                                              Spacer(Modifier.width(4.dp))
+                                              Text("إضافة زاوية (${matched.samplesCount})")
+                                          }
+                                      }
+                                  }
+                              } else {
+                                  Text("وجّه الإطار نحو أي جسم لتحليل بصمته...", color = Color.Gray)
+                              }
+                          }
+                      }
+                  }
+              }
+
+              // نافذة تسمية وحفظ الجسم الجديد
+              if (showSaveDialog && latestAnalysis != null) {
+                  var nameInput by remember { mutableStateOf("جسم #${savedShapes.size + 1}") }
+                  var notesInput by remember { mutableStateOf("") }
+
+                  AlertDialog(
+                      onDismissRequest = {
+                          showSaveDialog = false
+                          isPaused = false
+                      },
+                      title = { Text("تسجيل بصمة شكلية جديدة") },
+                      text = {
+                          Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                              Text(
+                                  "سيتم حفظ البصمة الشكلية واللونية لهذا الجسم لتمييزه مستقبلاً حتى عن الأجسام المشابهة له.",
+                                  fontSize = 12.sp,
+                                  color = Color.LightGray
+                              )
+                              OutlinedTextField(
+                                  value = nameInput,
+                                  onValueChange = { nameInput = it },
+                                  label = { Text("اسم أو رقم الجسم") },
+                                  singleLine = true
+                              )
+                              OutlinedTextField(
+                                  value = notesInput,
+                                  onValueChange = { notesInput = it },
+                                  label = { Text("تفاصيل إضافية (اختياري)") }
+                              )
+                          }
+                      },
+                      confirmButton = {
+                          Button(onClick = {
+                              val current = latestAnalysis!!
+                              dbHelper.insertShape(
+                                  name = nameInput.ifBlank { "جسم #${savedShapes.size + 1}" },
+                                  notes = notesInput,
+                                  colorName = current.dominantColorName,
+                                  colorHex = current.dominantColorHex,
+                                  aspectRatio = current.aspectRatio,
+                                  shapeEmbedding = current.shapeEmbedding,
+                                  colorHistogram = current.colorHistogram
+                              )
+                              savedShapes = dbHelper.getAllShapes()
+                              showSaveDialog = false
+                              isPaused = false
+                          }) {
+                              Text("حفظ البصمة")
+                          }
+                      },
+                      dismissButton = {
+                          TextButton(onClick = {
+                              showSaveDialog = false
+                              isPaused = false
+                          }) {
+                              Text("إلغاء")
+                          }
+                      }
+                  )
+              }
+
+              // قائمة الأجسام المحفوظة
+              if (showLibrarySheet) {
+                  ModalBottomSheet(onDismissRequest = { showLibrarySheet = false }) {
+                      Column(modifier = Modifier.padding(16.dp).fillMaxWidth()) {
+                          Text("قاعدة البصمات المحفوظة (${savedShapes.size})", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                          Spacer(Modifier.height(12.dp))
+                          if (savedShapes.isEmpty()) {
+                              Text("لا توجد أجسام مسجلة بعد.", color = Color.Gray, modifier = Modifier.padding(vertical = 24.dp))
+                          } else {
+                              LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                  items(savedShapes) { item ->
+                                      Card(modifier = Modifier.fillMaxWidth()) {
+                                          Row(
+                                              modifier = Modifier.padding(12.dp).fillMaxWidth(),
+                                              verticalAlignment = Alignment.CenterVertically
+                                          ) {
+                                              Box(
+                                                  modifier = Modifier
+                                                      .size(24.dp)
+                                                      .background(Color(item.dominantColorHex), CircleShape)
+                                              )
+                                              Spacer(Modifier.width(12.dp))
+                                              Column(modifier = Modifier.weight(1f)) {
+                                                  Text(item.name, fontWeight = FontWeight.Bold)
+                                                  Text(
+                                                      "اللون: ${item.dominantColorName} | زوايا مسجلة: ${item.samplesCount}",
+                                                      fontSize = 12.sp,
+                                                      color = Color.Gray
+                                                  )
+                                                  if (item.notes.isNotBlank()) {
+                                                      Text(item.notes, fontSize = 12.sp)
+                                                  }
+                                              }
+                                              IconButton(onClick = {
+                                                  dbHelper.deleteShape(item.id)
+                                                  savedShapes = dbHelper.getAllShapes()
+                                              }) {
+                                                  Icon(Icons.Default.Delete, contentDescription = "حذف", tint = Color(0xFFEF5350))
+                                              }
+                                          }
+                                      }
                                   }
                               }
                           }
+                          Spacer(Modifier.height(24.dp))
                       }
                   }
               }
           }
 
-          private fun cleanEndpointString(raw: String): String {
-              return raw
-                  .trim()
-                  .removePrefix("[")
-                  .removeSuffix("]")
-                  .trim()
-          }
+          @Composable
+          fun CameraPreviewWithAnalyzer(
+              boxScale: Float,
+              isPaused: Boolean,
+              onFrameAnalyzed: (Bitmap) -> Unit
+          ) {
+              val context = LocalContext.current
+              val lifecycleOwner = LocalLifecycleOwner.current
+              val currentScale by rememberUpdatedState(boxScale)
+              val currentPaused by rememberUpdatedState(isPaused)
+              val executor = remember { Executors.newSingleThreadExecutor() }
 
-          private suspend fun downloadAndInstallGguf(
-              context: Context,
-              urlStr: String,
-              onProgress: (Float) -> Unit
-          ): File = withContext(Dispatchers.IO) {
-              val modelsDir = File(context.filesDir, "models").apply { mkdirs() }
-              val rawFileName = urlStr.substringAfterLast("/").substringBefore("?").ifBlank { "local_model.gguf" }
-              val safeName = if (rawFileName.endsWith(".gguf", ignoreCase = true)) rawFileName else "$rawFileName.gguf"
-              val tempFile = File(modelsDir, "$safeName.part")
-              val finalFile = File(modelsDir, safeName)
+              AndroidView(
+                  factory = { ctx ->
+                      val previewView = PreviewView(ctx)
+                      val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
 
-              var conn: HttpURLConnection? = null
-              try {
-                  conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                      requestMethod = "GET"
-                      connectTimeout = 20000
-                      readTimeout = 30000
-                      instanceFollowRedirects = true
-                  }
-                  val code = conn.responseCode
-                  if (code !in 200..299) {
-                      throw IllegalStateException("فشل التحميل: رمز HTTP $code")
-                  }
-                  val contentLength = conn.contentLengthLong
-                  BufferedInputStream(conn.inputStream).use { input ->
-                      FileOutputStream(tempFile).use { output ->
-                          val buffer = ByteArray(16 * 1024)
-                          var totalRead = 0L
-                          while (true) {
-                              val read = input.read(buffer)
-                              if (read == -1) break
-                              output.write(buffer, 0, read)
-                              totalRead += read
-                              if (contentLength > 0L) {
-                                  onProgress((totalRead.toFloat() / contentLength.toFloat()).coerceIn(0f, 1f))
-                              }
+                      cameraProviderFuture.addListener({
+                          val cameraProvider = cameraProviderFuture.get()
+                          val preview = Preview.Builder().build().also {
+                              it.setSurfaceProvider(previewView.surfaceProvider)
                           }
-                          output.flush()
-                      }
-                  }
-                  verifyGgufHeader(tempFile)
-                  if (finalFile.exists()) finalFile.delete()
-                  if (!tempFile.renameTo(finalFile)) {
-                      tempFile.copyTo(finalFile, overwrite = true)
-                      tempFile.delete()
-                  }
-                  onProgress(1f)
-                  finalFile
-              } finally {
-                  conn?.disconnect()
-              }
-          }
 
-          private suspend fun installGgufFromUri(
-              context: Context,
-              uri: Uri,
-              onProgress: (Float) -> Unit
-          ): File = withContext(Dispatchers.IO) {
-              val modelsDir = File(context.filesDir, "models").apply { mkdirs() }
-              val target = File(modelsDir, "installed_local_model.gguf")
-              val temp = File(modelsDir, "installed_local_model.gguf.part")
+                          var lastProcessTime = 0L
+                          val imageAnalyzer = ImageAnalysis.Builder()
+                              .setTargetResolution(Size(640, 480))
+                              .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                              .build()
+                              .also { analysis ->
+                                  analysis.setAnalyzer(executor) { imageProxy ->
+                                      val now = System.currentTimeMillis()
+                                      if (!currentPaused && now - lastProcessTime > 300L) {
+                                          lastProcessTime = now
+                                          val cropped = cropCenterFromProxy(imageProxy, currentScale)
+                                          if (cropped != null) {
+                                              onFrameAnalyzed(cropped)
+                                          }
+                                      }
+                                      imageProxy.close()
+                                  }
+                              }
 
-              val inputStream = context.contentResolver.openInputStream(uri)
-                  ?: throw IllegalStateException("تعذر فتح الملف المختار")
+                          try {
+                              cameraProvider.unbindAll()
+                              cameraProvider.bindToLifecycle(
+                                  lifecycleOwner,
+                                  CameraSelector.DEFAULT_BACK_CAMERA,
+                                  preview,
+                                  imageAnalyzer
+                              )
+                          } catch (_: Exception) {
+                          }
+                      }, ContextCompat.getMainExecutor(ctx))
 
-              BufferedInputStream(inputStream).use { input ->
-                  FileOutputStream(temp).use { output ->
-                      val buffer = ByteArray(16 * 1024)
-                      var bytesCopied = 0L
-                      while (true) {
-                          val read = input.read(buffer)
-                          if (read == -1) break
-                          output.write(buffer, 0, read)
-                          bytesCopied += read
-                          onProgress(((bytesCopied % (10L * 1024L * 1024L)).toFloat() / (10L * 1024L * 1024L)).coerceIn(0.1f, 0.95f))
-                      }
-                      output.flush()
-                  }
-              }
-              verifyGgufHeader(temp)
-              if (target.exists()) target.delete()
-              if (!temp.renameTo(target)) {
-                  temp.copyTo(target, overwrite = true)
-                  temp.delete()
-              }
-              onProgress(1f)
-              target
-          }
-
-          private fun verifyGgufHeader(file: File) {
-              if (!file.exists() || file.length() < 8L) {
-                  throw IllegalStateException("الملف فارغ أو أصغر من رأس GGUF")
-              }
-              val magic = ByteArray(4)
-              FileInputStream(file).use { fis ->
-                  val read = fis.read(magic)
-                  if (read != 4 || String(magic, Charsets.US_ASCII) != "GGUF") {
-                      throw IllegalStateException("الملف ليس بصيغة GGUF صحيحة (الرأس غير مطابق لـ GGUF)")
-                  }
-              }
-          }
-
-          private suspend fun runCommanderLoop(
-              context: Context,
-              apiKey: String,
-              geminiModel: String,
-              userGoal: String,
-              activeGgufPath: String,
-              onEnsureEngine: suspend (String) -> Boolean,
-              onLog: (role: String, title: String, detail: String, isError: Boolean) -> Unit
-          ) = withContext(Dispatchers.IO) {
-              val systemPrompt = """
-          أنت "القائد السحابي (Gemini)" لوكيل يعمل داخل تطبيق أندرويد يجمع بين Gemini السحابي ومحرك GGUF المحلي (llama.cpp).
-          مهمتك: إصدار أوامر دقيقة للوكيل المحلي بالداخل، ومراقبة نتيجة التنفيذ، وإذا حدث خطأ أو نقص في الفحص تصدر أمراً مصحّحاً.
-
-          الأدوات المتاحة داخل التطبيق (يجب استخدامها حصراً):
-          1. inspect_app_and_model: يفحص حالة مفتاح النموذج المحلي GGUF، حالة محرك llama.cpp، ذاكرة الهاتف RAM، التخزين المتاح، وحالة الشبكة. المعاملات: {}
-          2. list_app_files: يعرض الملفات الموجودة في مجلدات التطبيق الداخلية. المعاملات: {"target":"models_or_files"}
-          3. read_text_file: يقرأ ملفاً نصياً صغيراً داخل مجلد التطبيق. المعاملات: {"file_name":"اسم_الملف"}
-          4. run_local_gguf: يشغّل النموذج المحلي المثبّت (GGUF) عبر محرك llama.cpp لتنفيذ نص أو مهمة محلية. المعاملات: {"prompt":"النص_المطلوب","max_tokens":200}
-
-          قواعد الرد الصارمة:
-          أجب دائماً بكائن JSON واحد فقط وبأحد الشكلين التاليين بدون أي نص إضافي قبله أو بعده:
-
-          إذا أردت أن ينفذ الوكيل المحلي أمراً أو فحصاً أو يشغّل GGUF أو يصحح خطأً:
-          {"action":"call_tool","tool":"اسم_الأداة","reason":"سبب الأمر أو التصحيح","args":{}}
-
-          إذا اكتمل الفحص والرد وأردت إعطاء النتيجة النهائية للمستخدم:
-          {"action":"final_answer","answer":"الخلاصة النهائية الدقيقة للمستخدم"}
-          """.trimIndent()
-
-              val contents = JSONArray()
-
-              fun addTurn(role: String, text: String) {
-                  val part = JSONObject().put("text", text)
-                  val content = JSONObject()
-                      .put("role", role)
-                      .put("parts", JSONArray().put(part))
-                  contents.put(content)
-              }
-
-              addTurn("user", "الهدف المطلوب: $userGoal")
-              onLog("SYSTEM", "بدء دورة القيادة والمراقبة", "الهدف: $userGoal", false)
-
-              val maxSteps = 6
-              for (step in 1..maxSteps) {
-                  val rawGeminiReply = callGeminiGenerateContent(
-                      apiKey = apiKey,
-                      model = geminiModel,
-                      systemInstruction = systemPrompt,
-                      contents = contents
-                  )
-
-                  val parsed = extractJsonObject(rawGeminiReply)
-                  if (parsed == null) {
-                      onLog(
-                          "ERROR",
-                          "خطوة $step: رد Gemini غير مطابق لصيغة JSON",
-                          rawGeminiReply,
-                          true
-                      )
-                      addTurn(
-                          "user",
-                          "الخطأ: ردك لم يكن JSON صالحاً. أعد الرد بصيغة JSON حصراً بدون علامات ``` أو كلام إضافي."
-                      )
-                      continue
-                  }
-
-                  val action = parsed.optString("action", "")
-                  when (action) {
-                      "final_answer" -> {
-                          val answer = parsed.optString("answer", rawGeminiReply)
-                          onLog("GEMINI", "النتيجة النهائية من Gemini (خطوة $step)", answer, false)
-                          return@withContext
-                      }
-
-                      "call_tool" -> {
-                          val toolName = parsed.optString("tool", "")
-                          val reason = parsed.optString("reason", "")
-                          val args = parsed.optJSONObject("args") ?: JSONObject()
-
-                          onLog(
-                              "GEMINI",
-                              "خطوة $step: أمر تنفيذ من Gemini -> $toolName",
-                              "السبب: $reason\nالمعاملات: $args",
-                              false
-                          )
-
-                          val toolResult = executeLocalTool(
-                              context = context,
-                              toolName = toolName,
-                              args = args,
-                              activeGgufPath = activeGgufPath,
-                              onEnsureEngine = onEnsureEngine
-                          )
-
-                          onLog(
-                              "EXECUTOR",
-                              if (toolResult.ok) "نجاح التنفيذ الداخلي: $toolName" else "فشل التنفيذ الداخلي: $toolName",
-                              toolResult.output,
-                              !toolResult.ok
-                          )
-
-                          addTurn("model", parsed.toString())
-                          addTurn(
-                              "user",
-                              "نتيجة تنفيذ الأداة ($toolName):\n${toolResult.output}\nإذا كان هناك خطأ أو نقص، صحّح الأمر في الخطوة التالية؛ وإلا أعطِ final_answer."
-                          )
-                      }
-
-                      else -> {
-                          onLog(
-                              "ERROR",
-                              "خطوة $step: action غير معروف ($action)",
-                              parsed.toString(),
-                              true
-                          )
-                          addTurn(
-                              "user",
-                              "الخطأ: قيمة action غير صالحة. استخدم فقط call_tool أو final_answer."
-                          )
-                      }
-                  }
-              }
-
-              onLog(
-                  "ERROR",
-                  "انتهت محاولات الحلقة",
-                  "تم الوصول إلى الحد الأقصى ($maxSteps) من الخطوات دون إغلاق المهمة.",
-                  true
+                      previewView
+                  },
+                  modifier = Modifier.fillMaxSize()
               )
           }
 
-          private suspend fun executeLocalTool(
-              context: Context,
-              toolName: String,
-              args: JSONObject,
-              activeGgufPath: String,
-              onEnsureEngine: suspend (String) -> Boolean
-          ): ToolExecutionResult {
-              return when (toolName) {
-                  "inspect_app_and_model" -> {
-                      val actManager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-                      val memInfo = ActivityManager.MemoryInfo()
-                      actManager.getMemoryInfo(memInfo)
-
-                      val stat = StatFs(Environment.getDataDirectory().path)
-                      val freeStorageBytes = stat.availableBlocksLong * stat.blockSizeLong
-                      val totalStorageBytes = stat.blockCountLong * stat.blockSizeLong
-
-                      val modelFile = if (activeGgufPath.isNotBlank()) File(activeGgufPath) else null
-                      val exists = modelFile != null && modelFile.exists() && modelFile.length() > 0
-                      val engineLoaded = if (exists) onEnsureEngine(modelFile!!.absolutePath) else false
-                      val modelStatus = if (exists) {
-                          "مثبّت | الاسم=${modelFile!!.name} | الحجم=${formatBytes(modelFile.length())} | محرك_GGUF=${if (engineLoaded) "جاهز" else "غير_جاهز"} | المسار=${modelFile.absolutePath}"
-                      } else {
-                          "غير مثبّت أو الملف مفقود"
-                      }
-
-                      val online = isNetworkAvailable(context)
-                      val report = JSONObject()
-                          .put("status", "ok")
-                          .put("native_bridge_loaded", LlamaNativeBridge.isNativeAvailable())
-                          .put("active_gguf_model", modelStatus)
-                          .put("avail_ram", formatBytes(memInfo.availMem))
-                          .put("total_ram", formatBytes(memInfo.totalMem))
-                          .put("low_memory", memInfo.lowMemory)
-                          .put("free_storage", formatBytes(freeStorageBytes))
-                          .put("total_storage", formatBytes(totalStorageBytes))
-                          .put("network_online", online)
-
-                      ToolExecutionResult(true, toolName, report.toString(2))
+          private fun cropCenterFromProxy(imageProxy: ImageProxy, boxScale: Float): Bitmap? {
+              return try {
+                  val rawBitmap = imageProxy.toBitmap()
+                  val rotation = imageProxy.imageInfo.rotationDegrees
+                  val rotated = if (rotation != 0) {
+                      val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
+                      Bitmap.createBitmap(rawBitmap, 0, 0, rawBitmap.width, rawBitmap.height, matrix, true)
+                  } else {
+                      rawBitmap
                   }
 
-                  "list_app_files" -> {
-                      val target = args.optString("target", "files")
-                      val dir = if (target == "models") File(context.filesDir, "models") else context.filesDir
-                      if (!dir.exists()) {
-                          return ToolExecutionResult(
-                              ok = false,
-                              tool = toolName,
-                              output = JSONObject()
-                                  .put("status", "error")
-                                  .put("error_code", "DIR_NOT_FOUND")
-                                  .put("message", "المجلد غير موجود: ${dir.absolutePath}")
-                                  .toString(2),
-                              errorCode = "DIR_NOT_FOUND"
-                          )
-                      }
-                      val arr = JSONArray()
-                      dir.listFiles()?.forEach { f ->
-                          arr.put(
-                              JSONObject()
-                                  .put("name", f.name)
-                                  .put("is_dir", f.isDirectory)
-                                  .put("size", formatBytes(f.length()))
-                          )
-                      }
-                      ToolExecutionResult(
-                          ok = true,
-                          tool = toolName,
-                          output = JSONObject()
-                              .put("status", "ok")
-                              .put("path", dir.absolutePath)
-                              .put("entries", arr)
-                              .toString(2)
-                      )
-                  }
+                  val minDim = min(rotated.width, rotated.height)
+                  val cropSize = (minDim * boxScale).toInt().coerceAtLeast(32)
+                  val left = ((rotated.width - cropSize) / 2).coerceAtLeast(0)
+                  val top = ((rotated.height - cropSize) / 2).coerceAtLeast(0)
 
-                  "read_text_file" -> {
-                      val fileName = args.optString("file_name", "").trim()
-                      if (fileName.isBlank() || fileName.contains("..")) {
-                          return ToolExecutionResult(
-                              ok = false,
-                              tool = toolName,
-                              output = JSONObject()
-                                  .put("status", "error")
-                                  .put("error_code", "INVALID_FILE_NAME")
-                                  .put("message", "اسم الملف غير صالح أو فارغ")
-                                  .toString(2),
-                              errorCode = "INVALID_FILE_NAME"
-                          )
-                      }
-                      val targetFile = File(context.filesDir, fileName)
-                      if (!targetFile.exists() || !targetFile.isFile) {
-                          return ToolExecutionResult(
-                              ok = false,
-                              tool = toolName,
-                              output = JSONObject()
-                                  .put("status", "error")
-                                  .put("error_code", "FILE_NOT_FOUND")
-                                  .put("message", "الملف غير موجود داخل مجلد التطبيق: $fileName")
-                                  .toString(2),
-                              errorCode = "FILE_NOT_FOUND"
-                          )
-                      }
-                      val content = targetFile.readText(Charsets.UTF_8).take(2000)
-                      ToolExecutionResult(
-                          ok = true,
-                          tool = toolName,
-                          output = JSONObject()
-                              .put("status", "ok")
-                              .put("file_name", fileName)
-                              .put("content_preview", content)
-                              .toString(2)
-                      )
-                  }
-
-                  "run_local_gguf" -> {
-                      val prompt = args.optString("prompt", "").trim()
-                      val maxTokens = args.optInt("max_tokens", 200).coerceIn(16, 1024)
-                      if (prompt.isBlank()) {
-                          return ToolExecutionResult(
-                              ok = false,
-                              tool = toolName,
-                              output = JSONObject()
-                                  .put("status", "error")
-                                  .put("error_code", "EMPTY_PROMPT")
-                                  .put("message", "النص المرسل للنموذج المحلي فارغ")
-                                  .toString(2),
-                              errorCode = "EMPTY_PROMPT"
-                          )
-                      }
-                      if (!LlamaNativeBridge.isNativeAvailable()) {
-                          return ToolExecutionResult(
-                              ok = false,
-                              tool = toolName,
-                              output = JSONObject()
-                                  .put("status", "error")
-                                  .put("error_code", "NATIVE_LIB_MISSING")
-                                  .put("message", "مكتبة libllama_jni.so غير متوفرة")
-                                  .toString(2),
-                              errorCode = "NATIVE_LIB_MISSING"
-                          )
-                      }
-                      val modelFile = if (activeGgufPath.isNotBlank()) File(activeGgufPath) else null
-                      if (modelFile == null || !modelFile.exists() || modelFile.length() < 8L) {
-                          return ToolExecutionResult(
-                              ok = false,
-                              tool = toolName,
-                              output = JSONObject()
-                                  .put("status", "error")
-                                  .put("error_code", "GGUF_MODEL_NOT_READY")
-                                  .put("message", "لم يتم تنزيل أو اختيار ملف GGUF صالح بعد")
-                                  .toString(2),
-                              errorCode = "GGUF_MODEL_NOT_READY"
-                          )
-                      }
-                      val ready = onEnsureEngine(modelFile.absolutePath)
-                      if (!ready) {
-                          return ToolExecutionResult(
-                              ok = false,
-                              tool = toolName,
-                              output = JSONObject()
-                                  .put("status", "error")
-                                  .put("error_code", "MODEL_INIT_FAILED")
-                                  .put("message", "تعذر تحميل ملف GGUF في محرك llama.cpp")
-                                  .toString(2),
-                              errorCode = "MODEL_INIT_FAILED"
-                          )
-                      }
-                      val generated = withContext(Dispatchers.IO) {
-                          LlamaNativeBridge.nativeGenerate(prompt, maxTokens)
-                      }
-                      ToolExecutionResult(
-                          ok = true,
-                          tool = toolName,
-                          output = JSONObject()
-                              .put("status", "ok")
-                              .put("model_file", modelFile.name)
-                              .put("response", generated)
-                              .toString(2)
-                      )
-                  }
-
-                  else -> {
-                      ToolExecutionResult(
-                          ok = false,
-                          tool = toolName,
-                          output = JSONObject()
-                              .put("status", "error")
-                              .put("error_code", "UNKNOWN_TOOL")
-                              .put("message", "الأداة غير معرفة في المنفذ المحلي: $toolName")
-                              .toString(2),
-                          errorCode = "UNKNOWN_TOOL"
-                      )
-                  }
-              }
-          }
-
-          private fun callGeminiGenerateContent(
-              apiKey: String,
-              model: String,
-              systemInstruction: String,
-              contents: JSONArray
-          ): String {
-              val cleanKey = cleanEndpointString(apiKey)
-              val cleanModel = cleanEndpointString(model).ifBlank { "gemini-2.5-flash" }
-              val endpoint = "[https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent?key=$cleanKey](https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent?key=$cleanKey)"
-              val payload = JSONObject()
-                  .put(
-                      "systemInstruction",
-                      JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemInstruction)))
-                  )
-                  .put("contents", contents)
-                  .put(
-                      "generationConfig",
-                      JSONObject()
-                          .put("temperature", 0.1)
-                          .put("responseMimeType", "application/json")
-                  )
-
-              var conn: HttpURLConnection? = null
-              try {
-                  conn = (URL(cleanEndpointString(endpoint)).openConnection() as HttpURLConnection).apply {
-                      requestMethod = "POST"
-                      connectTimeout = 20000
-                      readTimeout = 30000
-                      doOutput = true
-                      setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                  }
-
-                  OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
-                      writer.write(payload.toString())
-                      writer.flush()
-                  }
-
-                  val code = conn.responseCode
-                  val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                  val body = BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
-
-                  if (code !in 200..299) {
-                      throw IllegalStateException("خطأ من Gemini API ($code): $body")
-                  }
-
-                  val root = JSONObject(body)
-                  val candidates = root.optJSONArray("candidates") ?: JSONArray()
-                  val first = candidates.optJSONObject(0) ?: throw IllegalStateException("رد Gemini فارغ")
-                  val parts = first.optJSONObject("content")?.optJSONArray("parts") ?: JSONArray()
-                  return parts.optJSONObject(0)?.optString("text", "") ?: ""
-              } finally {
-                  conn?.disconnect()
-              }
-          }
-
-          private fun extractJsonObject(raw: String): JSONObject? {
-              val trimmed = raw.trim()
-              try {
-                  return JSONObject(trimmed)
+                  Bitmap.createBitmap(rotated, left, top, cropSize, cropSize)
               } catch (_: Exception) {
+                  null
               }
-              val start = trimmed.indexOf('{')
-              val end = trimmed.lastIndexOf('}')
-              if (start != -1 && end > start) {
-                  return try {
-                      JSONObject(trimmed.substring(start, end + 1))
-                  } catch (_: Exception) {
-                      null
-                  }
-              }
-              return null
-          }
-
-          private fun isNetworkAvailable(context: Context): Boolean {
-              val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-              val network = cm.activeNetwork ?: return false
-              val caps = cm.getNetworkCapabilities(network) ?: return false
-              return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-          }
-
-          private fun formatBytes(bytes: Long): String {
-              if (bytes < 1024L) return "$bytes B"
-              val kb = bytes / 1024.0
-              if (kb < 1024.0) return String.format(Locale.US, "%.1f KB", kb)
-              val mb = kb / 1024.0
-              if (mb < 1024.0) return String.format(Locale.US, "%.1f MB", mb)
-              val gb = mb / 1024.0
-              return String.format(Locale.US, "%.2f GB", gb)
           }
           EOF
 
-      - name: Build Debug APK
-        run: gradle assembleDebug
+      - name: 6. Initialize Gradle Wrapper & Build Debug APK
+        run: |
+          gradle wrapper --gradle-version 8.5
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+          ls -lh app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Upload APK Artifact
+      - name: 7. Upload Ready-to-Install APK
         uses: actions/upload-artifact@v4
         with:
-          name: GeminiAgentCommander-debug-apk
+          name: ShapeID-App-Debug
           path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
