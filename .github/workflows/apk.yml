@@ -1,4 +1,4 @@
-name: Build & Audit ShapeID APK
+name: Build & Test ShapeID Re-Identification APK
 
 on:
   push:
@@ -6,32 +6,36 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-and-audit:
+  build-and-test-android-apk:
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
     steps:
+      # 1. جلب ملفات المستودع الحالي
       - name: 1. Checkout Repository
         uses: actions/checkout@v4
 
+      # 2. إعداد بيئة Java 17 لبناء مشروع أندرويد
       - name: 2. Set up JDK 17
         uses: actions/setup-java@v4
         with:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: 3. Set up Python 3.10
+      # 3. إعداد بيئة Python لتصدير واختبار نموذج استخراج البصمة الشكلية
+      - name: 3. Set up Python for ONNX Model Export & Test
         uses: actions/setup-python@v5
         with:
           python-version: '3.10'
 
-      - name: 4. Export & Verify ONNX Model
+      # 4. تصدير نموذج MobileNetV3-Large وضبط IR version = 9 واختباره فعلياً
+      - name: 4. Generate, Test and Verify Shape Re-ID ONNX Model
         run: |
           pip install --quiet torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          pip install --quiet onnx onnxruntime numpy
+          pip install --quiet onnx onnxscript onnxruntime numpy
           mkdir -p app/src/main/assets
 
-          python3 - << 'EOF'
+          cat << 'EOF' > export_model.py
           import os
           import numpy as np
           import onnx
@@ -41,9 +45,15 @@ jobs:
           import torchvision.models as models
 
           class ShapeEmbedder(nn.Module):
+              """
+              نموذج استخراج بصمة شكلية (Feature Embedder):
+              يأخذ صورة بحجم 224x224 ويعيد متجهاً معيارياً (L2 Normalized)
+              يمثل السمات البصرية والشكلية للجسم دون الاعتماد على تصنيفات نصية.
+              """
               def __init__(self):
                   super().__init__()
-                  base = models.mobilenet_v3_large(weights=models.MobileNet_V3_Large_Weights.DEFAULT)
+                  weights = models.MobileNet_V3_Large_Weights.DEFAULT
+                  base = models.mobilenet_v3_large(weights=weights)
                   self.features = base.features
                   self.avgpool = base.avgpool
                   self.flatten = nn.Flatten()
@@ -55,182 +65,1145 @@ jobs:
                   x = self.features(x)
                   x = self.avgpool(x)
                   x = self.flatten(x)
-                  return torch.nn.functional.normalize(x, p=2, dim=1)
+                  x = torch.nn.functional.normalize(x, p=2, dim=1)
+                  return x
 
-          out_path = "app/src/main/assets/shape_embedder.onnx"
-          model = ShapeEmbedder().eval()
-          dummy = torch.randn(1, 3, 224, 224)
+          def test_onnx_inference(path: str):
+              sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+              inp = sess.get_inputs()[0]
+              out = sess.get_outputs()[0]
 
-          with torch.no_grad():
-              torch.onnx.export(
-                  model,
-                  dummy,
-                  out_path,
-                  export_params=True,
-                  opset_version=13,
-                  do_constant_folding=True,
-                  input_names=["input"],
-                  output_names=["embedding"]
-              )
+              sample_a = np.random.rand(1, 3, 224, 224).astype(np.float32)
+              sample_b = np.random.rand(1, 3, 224, 224).astype(np.float32)
 
-          m = onnx.load(out_path)
-          m.ir_version = 9
-          onnx.checker.check_model(m)
-          onnx.save(m, out_path)
+              emb_a = sess.run([out.name], {inp.name: sample_a})[0][0]
+              emb_a_repeat = sess.run([out.name], {inp.name: sample_a})[0][0]
+              emb_b = sess.run([out.name], {inp.name: sample_b})[0][0]
 
-          sess = ort.InferenceSession(out_path, providers=["CPUExecutionProvider"])
-          inp_name = sess.get_inputs()[0].name
-          out_name = sess.get_outputs()[0].name
-          vec = sess.run([out_name], {inp_name: np.random.rand(1, 3, 224, 224).astype(np.float32)})[0]
-          norm = float(np.linalg.norm(vec[0]))
-          print(f"Model OK | Size: {os.path.getsize(out_path)/(1024*1024):.2f} MB | Dim: {vec.shape[-1]} | L2 Norm: {norm:.4f}")
-          assert abs(norm - 1.0) < 1e-2, f"Unexpected L2 norm: {norm}"
+              norm_a = float(np.linalg.norm(emb_a))
+              self_sim = float(np.dot(emb_a, emb_a_repeat))
+              diff_sim = float(np.dot(emb_a, emb_b))
+
+              print("=== ONNX MODEL TEST REPORT ===")
+              print(f"Input Name/Shape  : {inp.name} {inp.shape}")
+              print(f"Output Name/Shape : {out.name} {out.shape}")
+              print(f"Embedding Dim     : {emb_a.shape[0]}")
+              print(f"L2 Norm           : {norm_a:.6f}")
+              print(f"Same-Input Sim    : {self_sim:.6f}")
+              print(f"Random-Diff Sim   : {diff_sim:.6f}")
+
+              assert abs(norm_a - 1.0) < 1e-3, f"Invalid L2 norm: {norm_a}"
+              assert abs(self_sim - 1.0) < 1e-4, f"Non-deterministic output: {self_sim}"
+
+          def main():
+              model = ShapeEmbedder()
+              model.eval()
+              dummy_input = torch.randn(1, 3, 224, 224)
+              out_path = "app/src/main/assets/shape_embedder.onnx"
+
+              with torch.no_grad():
+                  torch.onnx.export(
+                      model,
+                      dummy_input,
+                      out_path,
+                      export_params=True,
+                      opset_version=13,
+                      do_constant_folding=True,
+                      input_names=["input"],
+                      output_names=["embedding"]
+                  )
+
+              # ضبط IR version إلى 9 ليتوافق مع onnxruntime-android
+              onnx_model = onnx.load(out_path)
+              onnx_model.ir_version = 9
+              onnx.checker.check_model(onnx_model)
+              onnx.save(onnx_model, out_path)
+
+              assert os.path.exists(out_path), "Exported ONNX file not found!"
+              size_mb = os.path.getsize(out_path) / (1024 * 1024)
+              print(f"Exported {out_path} with IR={onnx_model.ir_version} successfully ({size_mb:.2f} MB)")
+              test_onnx_inference(out_path)
+
+          if __name__ == "__main__":
+              main()
           EOF
 
-      - name: 5. Scaffold Android Project if Missing in Repo
+          python3 export_model.py
+          ls -lh app/src/main/assets/shape_embedder.onnx
+
+      # 5. إنشاء هيكل مشروع الأندرويد المنسق والموثق بالكامل
+      - name: 5. Create Documented Android Project Structure
         run: |
-          if [ ! -f settings.gradle ] || [ ! -f app/build.gradle ]; then
-            echo "Scaffolding Android project files..."
-            mkdir -p app/src/main/java/com/shahen/shapeid
+          mkdir -p app/src/main/java/com/shahen/shapeid
+          mkdir -p app/src/main/res/values
 
-            cat << 'EOF' > settings.gradle
-            pluginManagement {
-                repositories {
-                    google()
-                    mavenCentral()
-                    gradlePluginPortal()
-                }
-            }
-            dependencyResolutionManagement {
-                repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-                repositories {
-                    google()
-                    mavenCentral()
-                }
-            }
-            rootProject.name = "ShapeID"
-            include ':app'
-            EOF
+          cat << 'EOF' > settings.gradle
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "ShapeID"
+          include ':app'
+          EOF
 
-            cat << 'EOF' > build.gradle
-            plugins {
-                id 'com.android.application' version '8.2.2' apply false
-                id 'org.jetbrains.kotlin.android' version '1.9.22' apply false
-            }
-            EOF
+          cat << 'EOF' > build.gradle
+          plugins {
+              id 'com.android.application' version '8.2.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.22' apply false
+          }
+          EOF
 
-            cat << 'EOF' > gradle.properties
-            org.gradle.jvmargs=-Xmx3072m -Dfile.encoding=UTF-8
-            android.useAndroidX=true
-            kotlin.code.style=official
-            android.nonTransitiveRClass=true
-            EOF
+          cat << 'EOF' > gradle.properties
+          org.gradle.jvmargs=-Xmx3072m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          android.nonTransitiveRClass=true
+          EOF
 
-            cat << 'EOF' > app/build.gradle
-            plugins {
-                id 'com.android.application'
-                id 'org.jetbrains.kotlin.android'
-            }
+          cat << 'EOF' > app/build.gradle
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
 
-            android {
-                namespace 'com.shahen.shapeid'
-                compileSdk 34
+          android {
+              namespace 'com.shahen.shapeid'
+              compileSdk 34
 
-                defaultConfig {
-                    applicationId "com.shahen.shapeid"
-                    minSdk 26
-                    targetSdk 34
-                    versionCode 1
-                    versionName "1.0"
-                    ndk {
-                        abiFilters 'arm64-v8a'
-                    }
-                }
+              defaultConfig {
+                  applicationId "com.shahen.shapeid"
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
 
-                buildTypes {
-                    release { minifyEnabled false }
-                    debug { minifyEnabled false }
-                }
+                  ndk {
+                      abiFilters 'arm64-v8a'
+                  }
+              }
 
-                compileOptions {
-                    sourceCompatibility JavaVersion.VERSION_17
-                    targetCompatibility JavaVersion.VERSION_17
-                }
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                  }
+                  debug {
+                      minifyEnabled false
+                  }
+              }
 
-                kotlinOptions { jvmTarget = '17' }
-                buildFeatures { compose true }
-                composeOptions { kotlinCompilerExtensionVersion '1.5.8' }
-                androidResources { noCompress 'onnx' }
-                packaging { resources { excludes += '/META-INF/{AL2.0,LGPL2.1}' } }
-            }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
 
-            dependencies {
-                implementation 'androidx.core:core-ktx:1.12.0'
-                implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.7.0'
-                implementation 'androidx.activity:activity-compose:1.8.2'
-                implementation platform('androidx.compose:compose-bom:2024.02.00')
-                implementation 'androidx.compose.ui:ui'
-                implementation 'androidx.compose.ui:ui-graphics'
-                implementation 'androidx.compose.material3:material3'
-                implementation 'androidx.compose.material:material-icons-extended'
+              kotlinOptions {
+                  jvmTarget = '17'
+              }
 
-                def camerax_version = "1.3.1"
-                implementation "androidx.camera:camera-core:${camerax_version}"
-                implementation "androidx.camera:camera-camera2:${camerax_version}"
-                implementation "androidx.camera:camera-lifecycle:${camerax_version}"
-                implementation "androidx.camera:camera-view:${camerax_version}"
+              buildFeatures {
+                  compose true
+              }
 
-                implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.17.1'
-            }
-            EOF
+              composeOptions {
+                  kotlinCompilerExtensionVersion '1.5.8'
+              }
 
-            cat << 'EOF' > app/src/main/AndroidManifest.xml
-            <?xml version="1.0" encoding="utf-8"?>
-            <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-                <uses-feature android:name="android.hardware.camera" android:required="false" />
-                <uses-permission android:name="android.permission.CAMERA" />
-                <application
-                    android:allowBackup="true"
-                    android:label="بصمة الأشكال"
-                    android:supportsRtl="true"
-                    android:theme="@android:style/Theme.Material.NoActionBar">
-                    <activity
-                        android:name=".MainActivity"
-                        android:exported="true"
-                        android:screenOrientation="portrait">
-                        <intent-filter>
-                            <action android:name="android.intent.action.MAIN" />
-                            <category android:name="android.intent.category.LAUNCHER" />
-                        </intent-filter>
-                    </activity>
-                </application>
-            </manifest>
-            EOF
-          else
-            echo "Using existing Android project files from repository."
-          fi
+              androidResources {
+                  noCompress 'onnx'
+              }
 
-      - name: 6. Audit Source Presence & Offline Guarantees
+              packaging {
+                  resources {
+                      excludes += '/META-INF/{AL2.0,LGPL2.1}'
+                  }
+              }
+          }
+
+          dependencies {
+              implementation 'androidx.core:core-ktx:1.12.0'
+              implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.7.0'
+              implementation 'androidx.activity:activity-compose:1.8.2'
+              implementation platform('androidx.compose:compose-bom:2024.02.00')
+              implementation 'androidx.compose.ui:ui'
+              implementation 'androidx.compose.ui:ui-graphics'
+              implementation 'androidx.compose.material3:material3'
+              implementation 'androidx.compose.material:material-icons-extended'
+
+              def camerax_version = "1.3.1"
+              implementation "androidx.camera:camera-core:${camerax_version}"
+              implementation "androidx.camera:camera-camera2:${camerax_version}"
+              implementation "androidx.camera:camera-lifecycle:${camerax_version}"
+              implementation "androidx.camera:camera-view:${camerax_version}"
+
+              implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.17.1'
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-feature android:name="android.hardware.camera" android:required="false" />
+              <uses-permission android:name="android.permission.CAMERA" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="بصمة الأشكال"
+                  android:supportsRtl="true"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="portrait">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/shahen/shapeid/DatabaseHelper.kt
+          package com.shahen.shapeid
+
+          import android.content.ContentValues
+          import android.content.Context
+          import android.database.sqlite.SQLiteDatabase
+          import android.database.sqlite.SQLiteOpenHelper
+          import java.nio.ByteBuffer
+          import java.nio.ByteOrder
+          import kotlin.math.sqrt
+
+          data class ShapeRecord(
+              val id: Long,
+              val name: String,
+              val notes: String,
+              val dominantColorName: String,
+              val dominantColorHex: Int,
+              val aspectRatio: Float,
+              val shapeEmbedding: FloatArray,
+              val colorHistogram: FloatArray,
+              val samplesCount: Int,
+              val timestamp: Long
+          )
+
+          class DatabaseHelper(context: Context) : SQLiteOpenHelper(context, "shape_id_db.sqlite", null, 1) {
+
+              override fun onCreate(db: SQLiteDatabase) {
+                  db.execSQL("""
+                      CREATE TABLE shapes (
+                          id INTEGER PRIMARY KEY AUTOINCREMENT,
+                          name TEXT NOT NULL,
+                          notes TEXT NOT NULL,
+                          color_name TEXT NOT NULL,
+                          color_hex INTEGER NOT NULL,
+                          aspect_ratio REAL NOT NULL,
+                          shape_embedding BLOB NOT NULL,
+                          color_histogram BLOB NOT NULL,
+                          samples_count INTEGER NOT NULL DEFAULT 1,
+                          timestamp INTEGER NOT NULL
+                      )
+                  """.trimIndent())
+              }
+
+              override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+                  db.execSQL("DROP TABLE IF EXISTS shapes")
+                  onCreate(db)
+              }
+
+              fun insertShape(
+                  name: String,
+                  notes: String,
+                  colorName: String,
+                  colorHex: Int,
+                  aspectRatio: Float,
+                  shapeEmbedding: FloatArray,
+                  colorHistogram: FloatArray
+              ): Long {
+                  val values = ContentValues().apply {
+                      put("name", name)
+                      put("notes", notes)
+                      put("color_name", colorName)
+                      put("color_hex", colorHex)
+                      put("aspect_ratio", aspectRatio)
+                      put("shape_embedding", floatArrayToByteArray(shapeEmbedding))
+                      put("color_histogram", floatArrayToByteArray(colorHistogram))
+                      put("samples_count", 1)
+                      put("timestamp", System.currentTimeMillis())
+                  }
+                  return writableDatabase.insert("shapes", null, values)
+              }
+
+              fun reinforceShape(id: Long, newEmbedding: FloatArray, newColorHist: FloatArray) {
+                  val existing = getAllShapes().find { it.id == id } ?: return
+                  val n = existing.samplesCount.toFloat()
+
+                  val mergedShape = FloatArray(existing.shapeEmbedding.size) { i ->
+                      (existing.shapeEmbedding[i] * n + newEmbedding[i]) / (n + 1f)
+                  }
+                  val normShape = l2Normalize(mergedShape)
+
+                  val mergedColor = FloatArray(existing.colorHistogram.size) { i ->
+                      (existing.colorHistogram[i] * n + newColorHist[i]) / (n + 1f)
+                  }
+
+                  val values = ContentValues().apply {
+                      put("shape_embedding", floatArrayToByteArray(normShape))
+                      put("color_histogram", floatArrayToByteArray(mergedColor))
+                      put("samples_count", existing.samplesCount + 1)
+                      put("timestamp", System.currentTimeMillis())
+                  }
+                  writableDatabase.update("shapes", values, "id = ?", arrayOf(id.toString()))
+              }
+
+              fun deleteShape(id: Long) {
+                  writableDatabase.delete("shapes", "id = ?", arrayOf(id.toString()))
+              }
+
+              fun getAllShapes(): List<ShapeRecord> {
+                  val list = mutableListOf<ShapeRecord>()
+                  val cursor = readableDatabase.rawQuery("SELECT * FROM shapes ORDER BY timestamp DESC", null)
+                  cursor.use {
+                      while (it.moveToNext()) {
+                          list.add(
+                              ShapeRecord(
+                                  id = it.getLong(it.getColumnIndexOrThrow("id")),
+                                  name = it.getString(it.getColumnIndexOrThrow("name")),
+                                  notes = it.getString(it.getColumnIndexOrThrow("notes")),
+                                  dominantColorName = it.getString(it.getColumnIndexOrThrow("color_name")),
+                                  dominantColorHex = it.getInt(it.getColumnIndexOrThrow("color_hex")),
+                                  aspectRatio = it.getFloat(it.getColumnIndexOrThrow("aspect_ratio")),
+                                  shapeEmbedding = byteArrayToFloatArray(it.getBlob(it.getColumnIndexOrThrow("shape_embedding"))),
+                                  colorHistogram = byteArrayToFloatArray(it.getBlob(it.getColumnIndexOrThrow("color_histogram"))),
+                                  samplesCount = it.getInt(it.getColumnIndexOrThrow("samples_count")),
+                                  timestamp = it.getLong(it.getColumnIndexOrThrow("timestamp"))
+                              )
+                          )
+                      }
+                  }
+                  return list
+              }
+
+              private fun floatArrayToByteArray(floats: FloatArray): ByteArray {
+                  val buffer = ByteBuffer.allocate(floats.size * 4).order(ByteOrder.LITTLE_ENDIAN)
+                  for (f in floats) buffer.putFloat(f)
+                  return buffer.array()
+              }
+
+              private fun byteArrayToFloatArray(bytes: ByteArray): FloatArray {
+                  val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+                  val floats = FloatArray(bytes.size / 4)
+                  for (i in floats.indices) floats[i] = buffer.getFloat()
+                  return floats
+              }
+
+              private fun l2Normalize(vec: FloatArray): FloatArray {
+                  var sum = 0f
+                  for (v in vec) sum += v * v
+                  val norm = sqrt(sum).coerceAtLeast(1e-8f)
+                  return FloatArray(vec.size) { i -> vec[i] / norm }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/shahen/shapeid/ShapeVisionEngine.kt
+          package com.shahen.shapeid
+
+          import ai.onnxruntime.OnnxTensor
+          import ai.onnxruntime.OrtEnvironment
+          import ai.onnxruntime.OrtSession
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import java.nio.FloatBuffer
+          import kotlin.math.abs
+          import kotlin.math.sqrt
+
+          data class VisualAnalysisResult(
+              val shapeEmbedding: FloatArray,
+              val colorHistogram: FloatArray,
+              val dominantColorName: String,
+              val dominantColorHex: Int,
+              val aspectRatio: Float,
+              val sharpnessScore: Float,
+              val matchedRecord: ShapeRecord?,
+              val closestRecord: ShapeRecord?,
+              val similarityScore: Float,
+              val shapeOnlyScore: Float,
+              val colorOnlyScore: Float,
+              val ratioSimilarityScore: Float
+          )
+
+          class ShapeVisionEngine(context: Context) {
+              private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
+              private val session: OrtSession
+
+              init {
+                  val modelBytes = context.assets.open("shape_embedder.onnx").readBytes()
+                  val options = OrtSession.SessionOptions().apply {
+                      setIntraOpNumThreads(2)
+                  }
+                  session = env.createSession(modelBytes, options)
+              }
+
+              fun analyzeObject(croppedBitmap: Bitmap, savedShapes: List<ShapeRecord>): VisualAnalysisResult {
+                  val shapeEmb = extractShapeEmbedding(croppedBitmap)
+                  val (colorHist, domName, domHex) = extractColorDetails(croppedBitmap)
+                  val aspectRatio = croppedBitmap.width.toFloat() / croppedBitmap.height.toFloat().coerceAtLeast(1f)
+                  val sharpness = computeEdgeSharpness(croppedBitmap)
+
+                  var bestMatch: ShapeRecord? = null
+                  var closestRecord: ShapeRecord? = null
+                  var bestTotalScore = 0f
+                  var bestShapeScore = 0f
+                  var bestColorScore = 0f
+                  var bestRatioScore = 0f
+
+                  for (record in savedShapes) {
+                      val shapeSim = cosineSimilarity(shapeEmb, record.shapeEmbedding)
+                      val colorSim = cosineSimilarity(colorHist, record.colorHistogram)
+                      val ratioSim = (1f - abs(aspectRatio - record.aspectRatio) / (aspectRatio + record.aspectRatio).coerceAtLeast(1e-5f))
+                          .coerceIn(0f, 1f)
+                      val combined = (shapeSim * 0.68f) + (colorSim * 0.22f) + (ratioSim * 0.10f)
+
+                      if (combined > bestTotalScore) {
+                          bestTotalScore = combined
+                          bestShapeScore = shapeSim
+                          bestColorScore = colorSim
+                          bestRatioScore = ratioSim
+                          closestRecord = record
+                      }
+                  }
+
+                  val isConfirmedMatch = closestRecord != null && bestTotalScore >= 0.78f && bestShapeScore >= 0.74f
+                  if (isConfirmedMatch) {
+                      bestMatch = closestRecord
+                  }
+
+                  return VisualAnalysisResult(
+                      shapeEmbedding = shapeEmb,
+                      colorHistogram = colorHist,
+                      dominantColorName = domName,
+                      dominantColorHex = domHex,
+                      aspectRatio = aspectRatio,
+                      sharpnessScore = sharpness,
+                      matchedRecord = bestMatch,
+                      closestRecord = closestRecord,
+                      similarityScore = bestTotalScore,
+                      shapeOnlyScore = bestShapeScore,
+                      colorOnlyScore = bestColorScore,
+                      ratioSimilarityScore = bestRatioScore
+                  )
+              }
+
+              private fun extractShapeEmbedding(bitmap: Bitmap): FloatArray {
+                  val resized = Bitmap.createScaledBitmap(bitmap, 224, 224, true)
+                  val pixels = IntArray(224 * 224)
+                  resized.getPixels(pixels, 0, 224, 0, 0, 224, 224)
+
+                  val stride = 224 * 224
+                  val data = FloatArray(3 * stride)
+
+                  for (i in 0 until stride) {
+                      val px = pixels[i]
+                      data[i] = ((px shr 16) and 0xFF) / 255.0f
+                      data[stride + i] = ((px shr 8) and 0xFF) / 255.0f
+                      data[2 * stride + i] = (px and 0xFF) / 255.0f
+                  }
+
+                  val buffer = FloatBuffer.wrap(data)
+                  val inputTensor = OnnxTensor.createTensor(env, buffer, longArrayOf(1, 3, 224, 224))
+                  inputTensor.use { tensor ->
+                      session.run(mapOf("input" to tensor)).use { results ->
+                          val output = results[0].value as Array<FloatArray>
+                          return output[0]
+                      }
+                  }
+              }
+
+              private fun extractColorDetails(bitmap: Bitmap): Triple<FloatArray, String, Int> {
+                  val small = Bitmap.createScaledBitmap(bitmap, 64, 64, true)
+                  val hist = FloatArray(64)
+                  var rSum = 0L
+                  var gSum = 0L
+                  var bSum = 0L
+                  var count = 0
+
+                  for (y in 8 until 56) {
+                      for (x in 8 until 56) {
+                          val px = small.getPixel(x, y)
+                          val r = (px shr 16) and 0xFF
+                          val g = (px shr 8) and 0xFF
+                          val b = px and 0xFF
+
+                          rSum += r
+                          gSum += g
+                          bSum += b
+                          count++
+
+                          val idx = ((r / 64) * 16) + ((g / 64) * 4) + (b / 64)
+                          hist[idx] += 1f
+                      }
+                  }
+
+                  var normSum = 0f
+                  for (v in hist) normSum += v * v
+                  val norm = sqrt(normSum).coerceAtLeast(1e-8f)
+                  for (i in hist.indices) hist[i] /= norm
+
+                  val avgR = (rSum / count).toInt()
+                  val avgG = (gSum / count).toInt()
+                  val avgB = (bSum / count).toInt()
+                  val avgColor = Color.rgb(avgR, avgG, avgB)
+
+                  return Triple(hist, classifyArabicColorName(avgR, avgG, avgB), avgColor)
+              }
+
+              private fun classifyArabicColorName(r: Int, g: Int, b: Int): String {
+                  val hsv = FloatArray(3)
+                  Color.RGBToHSV(r, g, b, hsv)
+                  val hue = hsv[0]
+                  val sat = hsv[1]
+                  val valBrightness = hsv[2]
+
+                  if (valBrightness < 0.22f) return "أسود / داكن جداً"
+                  if (sat < 0.16f && valBrightness > 0.78f) return "أبيض / فاتح جداً"
+                  if (sat < 0.20f) return "رمادي"
+
+                  return when {
+                      hue < 18f || hue >= 340f -> "أحمر / بني محمر"
+                      hue < 42f -> "برتقالي / بني"
+                      hue < 68f -> "أصفر / ذهبي"
+                      hue < 160f -> "أخضر"
+                      hue < 200f -> "سماوي / فيروزي"
+                      hue < 255f -> "أزرق"
+                      hue < 300f -> "بنفسجي"
+                      else -> "وردي"
+                  }
+              }
+
+              private fun computeEdgeSharpness(bitmap: Bitmap): Float {
+                  val small = Bitmap.createScaledBitmap(bitmap, 64, 64, true)
+                  var diffSum = 0f
+                  var samples = 0
+                  for (y in 1 until 63) {
+                      for (x in 1 until 63) {
+                          val c = small.getPixel(x, y) and 0xFF
+                          val r = small.getPixel(x + 1, y) and 0xFF
+                          val d = small.getPixel(x, y + 1) and 0xFF
+                          diffSum += abs(c - r) + abs(c - d)
+                          samples++
+                      }
+                  }
+                  return (diffSum / samples.coerceAtLeast(1)).coerceIn(0f, 100f)
+              }
+
+              private fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {
+                  if (a.size != b.size) return 0f
+                  var dot = 0f
+                  var normA = 0f
+                  var normB = 0f
+                  for (i in a.indices) {
+                      dot += a[i] * b[i]
+                      normA += a[i] * a[i]
+                      normB += b[i] * b[i]
+                  }
+                  val denom = sqrt(normA) * sqrt(normB)
+                  return if (denom > 0f) (dot / denom).coerceIn(0f, 1f) else 0f
+              }
+
+              fun close() {
+                  runCatching { session.close() }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/shahen/shapeid/MainActivity.kt
+          package com.shahen.shapeid
+
+          import android.Manifest
+          import android.content.pm.PackageManager
+          import android.graphics.Bitmap
+          import android.graphics.Matrix
+          import android.os.Bundle
+          import android.util.Size
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.rememberLauncherForActivityResult
+          import androidx.activity.compose.setContent
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.camera.core.CameraSelector
+          import androidx.camera.core.ImageAnalysis
+          import androidx.camera.core.ImageProxy
+          import androidx.camera.core.Preview
+          import androidx.camera.lifecycle.ProcessCameraProvider
+          import androidx.camera.view.PreviewView
+          import androidx.compose.foundation.Canvas
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.border
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.foundation.shape.CircleShape
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.material.icons.Icons
+          import androidx.compose.material.icons.filled.Add
+          import androidx.compose.material.icons.filled.CheckCircle
+          import androidx.compose.material.icons.filled.Delete
+          import androidx.compose.material.icons.filled.List
+          import androidx.compose.material.icons.filled.Refresh
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.geometry.Offset
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.graphics.drawscope.Stroke
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.platform.LocalLifecycleOwner
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import androidx.compose.ui.viewinterop.AndroidView
+          import androidx.core.content.ContextCompat
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.withContext
+          import java.util.concurrent.Executors
+          import kotlin.math.min
+
+          class MainActivity : ComponentActivity() {
+              private var visionEngine: ShapeVisionEngine? = null
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  setContent {
+                      MaterialTheme(colorScheme = darkColorScheme()) {
+                          ShapeIdScreen(
+                              onEngineReady = { engine -> visionEngine = engine }
+                          )
+                      }
+                  }
+              }
+
+              override fun onDestroy() {
+                  visionEngine?.close()
+                  visionEngine = null
+                  super.onDestroy()
+              }
+          }
+
+          @OptIn(ExperimentalMaterial3Api::class)
+          @Composable
+          fun ShapeIdScreen(onEngineReady: (ShapeVisionEngine) -> Unit) {
+              val context = LocalContext.current
+              val dbHelper = remember { DatabaseHelper(context) }
+
+              var engine by remember { mutableStateOf<ShapeVisionEngine?>(null) }
+              var initError by remember { mutableStateOf<String?>(null) }
+
+              LaunchedEffect(Unit) {
+                  val result = withContext(Dispatchers.IO) {
+                      runCatching { ShapeVisionEngine(context) }
+                  }
+                  result.onSuccess { loaded ->
+                      engine = loaded
+                      onEngineReady(loaded)
+                  }.onFailure { err ->
+                      initError = err.localizedMessage ?: err.message ?: "تعذر تهيئة محرك الرؤية"
+                  }
+              }
+
+              var hasCameraPermission by remember {
+                  mutableStateOf(
+                      ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                  )
+              }
+
+              val permissionLauncher = rememberLauncherForActivityResult(
+                  ActivityResultContracts.RequestPermission()
+              ) { granted -> hasCameraPermission = granted }
+
+              LaunchedEffect(Unit) {
+                  if (!hasCameraPermission) {
+                      permissionLauncher.launch(Manifest.permission.CAMERA)
+                  }
+              }
+
+              var savedShapes by remember { mutableStateOf(dbHelper.getAllShapes()) }
+              var latestAnalysis by remember { mutableStateOf<VisualAnalysisResult?>(null) }
+              var boxScale by remember { mutableFloatStateOf(0.55f) }
+              var showSaveDialog by remember { mutableStateOf(false) }
+              var showLibrarySheet by remember { mutableStateOf(false) }
+              var isPaused by remember { mutableStateOf(false) }
+
+              if (initError != null) {
+                  Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                      Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                          Text("خطأ في تشغيل المحرك", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Color(0xFFEF5350))
+                          Spacer(Modifier.height(8.dp))
+                          Text(initError!!, fontSize = 13.sp, color = Color.LightGray)
+                      }
+                  }
+                  return
+              }
+
+              if (!hasCameraPermission) {
+                  Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                      Button(onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) }) {
+                          Text("تفعيل الكاميرا للتعرف على الأشكال")
+                      }
+                  }
+                  return
+              }
+
+              Scaffold(
+                  topBar = {
+                      TopAppBar(
+                          title = {
+                              Column {
+                                  Text("مُميّز الأشكال الفردية", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                                  Text(
+                                      if (engine == null) "جاري تحميل النموذج..." else "البصمات المحفوظة: ${savedShapes.size}",
+                                      fontSize = 12.sp,
+                                      color = Color(0xFF90CAF9)
+                                  )
+                              }
+                          },
+                          actions = {
+                              IconButton(onClick = { showLibrarySheet = true }) {
+                                  Icon(Icons.Default.List, contentDescription = "قاعدة البصمات")
+                              }
+                          }
+                      )
+                  }
+              ) { padding ->
+                  Column(
+                      modifier = Modifier
+                          .fillMaxSize()
+                          .padding(padding)
+                  ) {
+                      Box(
+                          modifier = Modifier
+                              .weight(1f)
+                              .fillMaxWidth()
+                      ) {
+                          CameraPreviewWithAnalyzer(
+                              boxScale = boxScale,
+                              isPaused = isPaused || engine == null,
+                              onFrameAnalyzed = { cropped ->
+                                  val activeEngine = engine ?: return@CameraPreviewWithAnalyzer
+                                  runCatching {
+                                      latestAnalysis = activeEngine.analyzeObject(cropped, savedShapes)
+                                  }
+                              }
+                          )
+
+                          val isMatched = latestAnalysis?.matchedRecord != null
+                          val frameColor = if (isMatched) Color(0xFF00E676) else Color(0xFFFFD54F)
+
+                          Canvas(modifier = Modifier.fillMaxSize()) {
+                              val minDim = min(size.width, size.height)
+                              val boxSize = minDim * boxScale
+                              val left = (size.width - boxSize) / 2f
+                              val top = (size.height - boxSize) / 2f
+
+                              drawRect(
+                                  color = frameColor,
+                                  topLeft = Offset(left, top),
+                                  size = androidx.compose.ui.geometry.Size(boxSize, boxSize),
+                                  style = Stroke(width = 6f)
+                              )
+                          }
+
+                          Column(
+                              modifier = Modifier
+                                  .align(Alignment.BottomCenter)
+                                  .fillMaxWidth()
+                                  .background(Color.Black.copy(alpha = 0.55f))
+                                  .padding(horizontal = 16.dp, vertical = 6.dp)
+                          ) {
+                              Row(
+                                  verticalAlignment = Alignment.CenterVertically,
+                                  horizontalArrangement = Arrangement.SpaceBetween,
+                                  modifier = Modifier.fillMaxWidth()
+                              ) {
+                                  Text("حجم إطار التقاط الجسم", fontSize = 12.sp, color = Color.White)
+                                  Text("${(boxScale * 100).toInt()}%", fontSize = 12.sp, color = Color(0xFF81D4FA))
+                              }
+                              Slider(
+                                  value = boxScale,
+                                  onValueChange = { boxScale = it },
+                                  valueRange = 0.25f..0.85f
+                              )
+                          }
+                      }
+
+                      Surface(
+                          color = Color(0xFF1A1C1E),
+                          shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+                          modifier = Modifier.fillMaxWidth()
+                      ) {
+                          Column(modifier = Modifier.padding(16.dp)) {
+                              val res = latestAnalysis
+                              if (res != null) {
+                                  val matched = res.matchedRecord
+                                  if (matched != null) {
+                                      Row(verticalAlignment = Alignment.CenterVertically) {
+                                          Icon(
+                                              Icons.Default.CheckCircle,
+                                              contentDescription = null,
+                                              tint = Color(0xFF00E676),
+                                              modifier = Modifier.size(28.dp)
+                                          )
+                                          Spacer(Modifier.width(8.dp))
+                                          Column(modifier = Modifier.weight(1f)) {
+                                              Text(
+                                                  text = "تم التعرف عليه: ${matched.name}",
+                                                  fontWeight = FontWeight.Bold,
+                                                  fontSize = 18.sp,
+                                                  color = Color(0xFF00E676)
+                                              )
+                                              if (matched.notes.isNotBlank()) {
+                                                  Text(matched.notes, fontSize = 13.sp, color = Color.LightGray)
+                                              }
+                                          }
+                                          Text(
+                                              text = "${(res.similarityScore * 100).toInt()}%",
+                                              fontWeight = FontWeight.Bold,
+                                              fontSize = 20.sp,
+                                              color = Color(0xFF00E676)
+                                          )
+                                      }
+                                  } else {
+                                      Text(
+                                          text = "جسم جديد / غير مطابق للبصمات المسجلة",
+                                          fontWeight = FontWeight.Bold,
+                                          fontSize = 16.sp,
+                                          color = Color(0xFFFFD54F)
+                                      )
+                                      if (savedShapes.isNotEmpty() && res.closestRecord != null) {
+                                          Text(
+                                              text = "أقرب جسم (${res.closestRecord.name}): ${(res.similarityScore * 100).toInt()}% (شكل ${(res.shapeOnlyScore * 100).toInt()}% | لون ${(res.colorOnlyScore * 100).toInt()}% | أبعاد ${(res.ratioSimilarityScore * 100).toInt()}%)",
+                                              fontSize = 12.sp,
+                                              color = Color.Gray
+                                          )
+                                      }
+                                  }
+
+                                  Spacer(Modifier.height(10.dp))
+
+                                  Row(
+                                      modifier = Modifier.fillMaxWidth(),
+                                      horizontalArrangement = Arrangement.SpaceBetween,
+                                      verticalAlignment = Alignment.CenterVertically
+                                  ) {
+                                      Row(verticalAlignment = Alignment.CenterVertically) {
+                                          Box(
+                                              modifier = Modifier
+                                                  .size(16.dp)
+                                                  .background(Color(res.dominantColorHex), CircleShape)
+                                                  .border(1.dp, Color.White, CircleShape)
+                                          )
+                                          Spacer(Modifier.width(6.dp))
+                                          Text("اللون: ${res.dominantColorName}", fontSize = 13.sp)
+                                      }
+                                      Text(
+                                          "نسيج التفاصيل: ${res.sharpnessScore.toInt()}",
+                                          fontSize = 13.sp,
+                                          color = Color(0xFFB0BEC5)
+                                      )
+                                  }
+
+                                  Spacer(Modifier.height(14.dp))
+
+                                  Row(
+                                      modifier = Modifier.fillMaxWidth(),
+                                      horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                  ) {
+                                      Button(
+                                          onClick = {
+                                              isPaused = true
+                                              showSaveDialog = true
+                                          },
+                                          modifier = Modifier.weight(1f),
+                                          colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1976D2))
+                                      ) {
+                                          Icon(Icons.Default.Add, contentDescription = null)
+                                          Spacer(Modifier.width(4.dp))
+                                          Text("حفظ كبصمة جديدة")
+                                      }
+
+                                      if (matched != null) {
+                                          OutlinedButton(
+                                              onClick = {
+                                                  dbHelper.reinforceShape(
+                                                      matched.id,
+                                                      res.shapeEmbedding,
+                                                      res.colorHistogram
+                                                  )
+                                                  savedShapes = dbHelper.getAllShapes()
+                                              },
+                                              modifier = Modifier.weight(1f)
+                                          ) {
+                                              Icon(Icons.Default.Refresh, contentDescription = null)
+                                              Spacer(Modifier.width(4.dp))
+                                              Text("إضافة زاوية (${matched.samplesCount})")
+                                          }
+                                      }
+                                  }
+                              } else {
+                                  Text(
+                                      if (engine == null) "يرجى الانتظار لحظة، جاري تجهيز محرك الرؤية..." else "وجّه الإطار نحو أي جسم لتحليل بصمته...",
+                                      color = Color.Gray
+                                  )
+                              }
+                          }
+                      }
+                  }
+              }
+
+              if (showSaveDialog && latestAnalysis != null) {
+                  var nameInput by remember { mutableStateOf("جسم #${savedShapes.size + 1}") }
+                  var notesInput by remember { mutableStateOf("") }
+
+                  AlertDialog(
+                      onDismissRequest = {
+                          showSaveDialog = false
+                          isPaused = false
+                      },
+                      title = { Text("تسجيل بصمة شكلية جديدة") },
+                      text = {
+                          Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                              Text(
+                                  "سيتم حفظ البصمة الشكلية واللونية لهذا الجسم لتمييزه مستقبلاً حتى عن الأجسام المشابهة له.",
+                                  fontSize = 12.sp,
+                                  color = Color.LightGray
+                              )
+                              OutlinedTextField(
+                                  value = nameInput,
+                                  onValueChange = { nameInput = it },
+                                  label = { Text("اسم أو رقم الجسم") },
+                                  singleLine = true
+                              )
+                              OutlinedTextField(
+                                  value = notesInput,
+                                  onValueChange = { notesInput = it },
+                                  label = { Text("تفاصيل إضافية (اختياري)") }
+                              )
+                          }
+                      },
+                      confirmButton = {
+                          Button(onClick = {
+                              val current = latestAnalysis!!
+                              dbHelper.insertShape(
+                                  name = nameInput.ifBlank { "جسم #${savedShapes.size + 1}" },
+                                  notes = notesInput,
+                                  colorName = current.dominantColorName,
+                                  colorHex = current.dominantColorHex,
+                                  aspectRatio = current.aspectRatio,
+                                  shapeEmbedding = current.shapeEmbedding,
+                                  colorHistogram = current.colorHistogram
+                              )
+                              savedShapes = dbHelper.getAllShapes()
+                              showSaveDialog = false
+                              isPaused = false
+                          }) {
+                              Text("حفظ البصمة")
+                          }
+                      },
+                      dismissButton = {
+                          TextButton(onClick = {
+                              showSaveDialog = false
+                              isPaused = false
+                          }) {
+                              Text("إلغاء")
+                          }
+                      }
+                  )
+              }
+
+              if (showLibrarySheet) {
+                  ModalBottomSheet(onDismissRequest = { showLibrarySheet = false }) {
+                      Column(modifier = Modifier.padding(16.dp).fillMaxWidth()) {
+                          Text("قاعدة البصمات المحفوظة (${savedShapes.size})", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                          Spacer(Modifier.height(12.dp))
+                          if (savedShapes.isEmpty()) {
+                              Text("لا توجد أجسام مسجلة بعد.", color = Color.Gray, modifier = Modifier.padding(vertical = 24.dp))
+                          } else {
+                              LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                  items(savedShapes) { item ->
+                                      Card(modifier = Modifier.fillMaxWidth()) {
+                                          Row(
+                                              modifier = Modifier.padding(12.dp).fillMaxWidth(),
+                                              verticalAlignment = Alignment.CenterVertically
+                                          ) {
+                                              Box(
+                                                  modifier = Modifier
+                                                      .size(24.dp)
+                                                      .background(Color(item.dominantColorHex), CircleShape)
+                                              )
+                                              Spacer(Modifier.width(12.dp))
+                                              Column(modifier = Modifier.weight(1f)) {
+                                                  Text(item.name, fontWeight = FontWeight.Bold)
+                                                  Text(
+                                                      "اللون: ${item.dominantColorName} | زوايا مسجلة: ${item.samplesCount}",
+                                                      fontSize = 12.sp,
+                                                      color = Color.Gray
+                                                  )
+                                                  if (item.notes.isNotBlank()) {
+                                                      Text(item.notes, fontSize = 12.sp)
+                                                  }
+                                              }
+                                              IconButton(onClick = {
+                                                  dbHelper.deleteShape(item.id)
+                                                  savedShapes = dbHelper.getAllShapes()
+                                              }) {
+                                                  Icon(Icons.Default.Delete, contentDescription = "حذف", tint = Color(0xFFEF5350))
+                                              }
+                                          }
+                                      }
+                                  }
+                              }
+                          }
+                          Spacer(Modifier.height(24.dp))
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun CameraPreviewWithAnalyzer(
+              boxScale: Float,
+              isPaused: Boolean,
+              onFrameAnalyzed: (Bitmap) -> Unit
+          ) {
+              val context = LocalContext.current
+              val lifecycleOwner = LocalLifecycleOwner.current
+              val currentScale by rememberUpdatedState(boxScale)
+              val currentPaused by rememberUpdatedState(isPaused)
+              val executor = remember { Executors.newSingleThreadExecutor() }
+
+              DisposableEffect(executor) {
+                  onDispose {
+                      runCatching { executor.shutdown() }
+                  }
+              }
+
+              AndroidView(
+                  factory = { ctx ->
+                      val previewView = PreviewView(ctx)
+                      val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
+
+                      cameraProviderFuture.addListener({
+                          runCatching {
+                              val cameraProvider = cameraProviderFuture.get()
+                              val preview = Preview.Builder().build().also {
+                                  it.setSurfaceProvider(previewView.surfaceProvider)
+                              }
+
+                              var lastProcessTime = 0L
+                              val imageAnalyzer = ImageAnalysis.Builder()
+                                  .setTargetResolution(Size(640, 480))
+                                  .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                                  .build()
+                                  .also { analysis ->
+                                      analysis.setAnalyzer(executor) { imageProxy ->
+                                          val now = System.currentTimeMillis()
+                                          if (!currentPaused && now - lastProcessTime > 350L) {
+                                              lastProcessTime = now
+                                              val cropped = cropCenterFromProxy(imageProxy, currentScale)
+                                              if (cropped != null) {
+                                                  onFrameAnalyzed(cropped)
+                                              }
+                                          }
+                                          imageProxy.close()
+                                      }
+                                  }
+
+                              cameraProvider.unbindAll()
+                              cameraProvider.bindToLifecycle(
+                                  lifecycleOwner,
+                                  CameraSelector.DEFAULT_BACK_CAMERA,
+                                  preview,
+                                  imageAnalyzer
+                              )
+                          }
+                      }, ContextCompat.getMainExecutor(ctx))
+
+                      previewView
+                  },
+                  modifier = Modifier.fillMaxSize()
+              )
+          }
+
+          private fun cropCenterFromProxy(imageProxy: ImageProxy, boxScale: Float): Bitmap? {
+              return try {
+                  val rawBitmap = imageProxy.toBitmap()
+                  val rotation = imageProxy.imageInfo.rotationDegrees
+                  val rotated = if (rotation != 0) {
+                      val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
+                      Bitmap.createBitmap(rawBitmap, 0, 0, rawBitmap.width, rawBitmap.height, matrix, true)
+                  } else {
+                      rawBitmap
+                  }
+
+                  val minDim = min(rotated.width, rotated.height)
+                  val cropSize = (minDim * boxScale).toInt().coerceAtLeast(32)
+                  val left = ((rotated.width - cropSize) / 2).coerceAtLeast(0)
+                  val top = ((rotated.height - cropSize) / 2).coerceAtLeast(0)
+
+                  Bitmap.createBitmap(rotated, left, top, cropSize, cropSize)
+              } catch (_: Exception) {
+                  null
+              }
+          }
+          EOF
+
+      # 5.5 فحص سلامة جميع الملفات المصدرية وضمان العمل المحلي بدون اتصال خارجي
+      - name: 5.5 Verify Generated Project Files & Offline Logic
         run: |
+          echo "=== PROJECT FILES VERIFICATION ==="
           for f in \
-            app/src/main/java/com/shahen/shapeid/MainActivity.kt \
-            app/src/main/java/com/shahen/shapeid/ShapeVisionEngine.kt \
+            settings.gradle \
+            build.gradle \
+            gradle.properties \
+            app/build.gradle \
+            app/src/main/AndroidManifest.xml \
+            app/src/main/assets/shape_embedder.onnx \
             app/src/main/java/com/shahen/shapeid/DatabaseHelper.kt \
-            app/src/main/assets/shape_embedder.onnx
+            app/src/main/java/com/shahen/shapeid/ShapeVisionEngine.kt \
+            app/src/main/java/com/shahen/shapeid/MainActivity.kt
           do
-            test -f "$f" && echo "OK: $f" || (echo "ERROR: Missing $f" && exit 1)
+            test -s "$f" && echo "OK (non-empty): $f" || (echo "ERROR (missing/empty): $f" && exit 1)
           done
 
-          grep -rnE "Retrofit|OkHttp|http://|https://" app/src/main/java/ || echo "Offline check passed."
+          echo "=== OFFLINE & THRESHOLD AUDIT ==="
+          grep -rnE "Retrofit|OkHttp|http://|https://" app/src/main/java/ || echo "OK: No network clients in Kotlin code"
+          grep -nE "isConfirmedMatch|closestRecord|ratioSimilarityScore" app/src/main/java/com/shahen/shapeid/ShapeVisionEngine.kt || true
 
-      - name: 7. Build Debug APK
+      # 6. تهيئة Gradle Wrapper وبناء ملف APK وطباعة تفاصيله
+      - name: 6. Initialize Gradle Wrapper & Build Debug APK
         run: |
           gradle wrapper --gradle-version 8.5
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon --stacktrace
+          echo "=== APK BUILD REPORT ==="
           ls -lh app/build/outputs/apk/debug/app-debug.apk
+          sha256sum app/build/outputs/apk/debug/app-debug.apk
 
-      - name: 8. Upload Debug APK Artifact
+      # 7. رفع ملف APK النهائي
+      - name: 7. Upload Ready-to-Install APK
         uses: actions/upload-artifact@v4
         with:
           name: ShapeID-App-Debug
